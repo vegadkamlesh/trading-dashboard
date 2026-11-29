@@ -574,7 +574,7 @@ function ExitRulesCard({ st }: { st: Algo2Status }) {
     c.max_hold_minutes > 0 ? `${c.max_hold_minutes}-minute rule: T1 not reached in ${c.max_hold_minutes} min → exit (theta).` : "Hold-time rule: OFF.",
     `Time exit: ${c.exit_time} (before Dhan INTRADAY auto square-off). New entries till ${c.entry_cutoff}, windows ${c.trade_windows}.`,
     `Trades: ${c.trade_limit ? `max ${c.max_trades}/day` : "no daily limit"}, ${c.allow_overlap ? "overlap ON — new signals enter while earlier trades are open (max 10 per account)" : "one at a time — next only after the previous one closes"}${c.stop_after_sl ? "; after any stop-loss exit no more trades today" : ""}${c.stop_after_loss ? "; after any loss no more trades today" : ""}.`,
-    c.first3_rule ? "First-3 rule: first 3 trades always taken; then all same side + avg ≥ 0 → only that side, all same side + avg < 0 → every signal buys the opposite side, mixed → normal." : "First-3 rule: OFF.",
+    c.first3_rule ? "First-3 rule: first 3 trades always taken (no money in the Dhan account → PAPER trade, counts only for the decision); then all same side + avg ≥ 0 → only that side, all same side + avg < 0 → every signal buys the opposite side, mixed → normal." : "First-3 rule: OFF.",
     Number(c.virtual_capital) > 0 ? `Virtual budget: Rs${Number(c.virtual_capital).toLocaleString("en-IN")} + today's net − open premium; from the 4th trade a signal is skipped if 1 entry costs more than this, and resumes once an exit frees budget.` : "Virtual budget: OFF.",
     `Priority over Algo 1: ${c.priority_over_algo1 ? "ON — if Algo 1's open LIVE trade leaves too little balance, Algo 1 is exited at market and Algo 2 enters as soon as that SELL fills" : "OFF — Algo 2 skips the signal when balance is short"}.`,
   ];

@@ -251,10 +251,11 @@ class Algo2Engine(AlgoEngine):
                                      state_file="state.json" if slot == 0 else f"state-slot{slot}.json")
         super().__init__(account_id)
         self.cfg = Algo2Config()
+        self._paper_entry = False   # True only while placing a first-3 PAPER trade in LIVE mode
 
     # ------------------------------------------------------------ hooks
     def _is_dry(self) -> bool:
-        return self._group_ref.dry_run
+        return self._group_ref.dry_run or self._paper_entry
 
     def _siblings(self) -> List["Algo2Engine"]:
         slots = getattr(self._group_ref, "slots", None) or {}
@@ -265,10 +266,12 @@ class Algo2Engine(AlgoEngine):
                    for e in self._siblings())
 
     def _today_pnl(self) -> Tuple[float, int]:
-        total, count = super()._today_pnl()
-        for e in self._siblings():
-            t, c = base.AlgoEngine._today_pnl(e)
-            total, count = total + t, count + c
+        """Real (money) P&L over all slots; first-3 PAPER trades taken in LIVE mode are excluded."""
+        total, count = 0.0, 0
+        for e in [self, *self._siblings()]:
+            for t in e._today_trades:
+                if str(t.get("date") or e._day) == str(e._day) and not self._group_ref.is_paper_trade(t):
+                    total, count = total + float(t.get("premiumPnl") or 0), count + 1
         return total, count
 
     def _log(self, msg: str, level: str = "info", notification: str = "algo_update", **extra: Any) -> None:
@@ -581,6 +584,27 @@ class Algo2Engine(AlgoEngine):
         await self._enter(leg, direction)
         return True
 
+    async def enter_paper(self, leg: DayLeg, direction: str, reason: str) -> bool:
+        """First-3 phase in LIVE mode with no money for the trade: take it as a PAPER trade.
+
+        It only counts for today's first-3 decision; budget and real P&L ignore it."""
+        if self._position is not None or self._is_dry():
+            return False
+        leg.status, leg.note, leg.error, leg.signal, leg.lot_cap = "watching", "", "", None, None
+        leg.funds_retries = max(1, leg.funds_retries)   # accepted signal: no breakout recheck
+        ce_pe = "CE" if direction == "CALL" else "PE"
+        self._log(f"{leg.index_key} {direction}: first-3 phase, no money ({reason.strip()[:140]}) -> "
+                  f"PAPER {int(leg.strike or 0)} {ce_pe} (counts for the first-3 decision only)",
+                  level="warn", index=leg.index_key,
+                  telegram=(f"📝 PAPER trade (first-3 phase): {leg.index_key} {int(leg.strike or 0)} {ce_pe}\n"
+                            f"Reason: {reason.strip()[:200]}\nCounts only for the first-3 decision, no money."))
+        self._paper_entry = True
+        try:
+            await self._enter(leg, direction)
+        finally:
+            self._paper_entry = False
+        return self._position is not None
+
     def _contract_tag(self, leg: Any) -> str:
         return "ATM" if self.cfg.strike_mode == "atm" or getattr(leg, "_atm_tried", False) else "ITM"
 
@@ -594,7 +618,11 @@ class Algo2Engine(AlgoEngine):
         if (now.hour * 60 + now.minute >= self._cutoff_min(now) or not base._FUNDS_REJECT.search(leg.note or "")
                 or time.time() - (pos.entry_ts or 0) > base.FUNDS_RETRY_WINDOW):
             return False
-        return await self.enter_atm(leg, pos.option_type, leg.note)
+        if await self.enter_atm(leg, pos.option_type, leg.note):
+            return True
+        if self._group_ref.first3_paper_ok(self.account_id, now.date().isoformat()):
+            return await self.enter_paper(leg, pos.option_type, leg.note)
+        return False
 
     # ------------------------------------------------- priority over Algo 1
     def _algo1_blocking_position(self) -> Optional[Position]:
@@ -2008,7 +2036,7 @@ class Algo2Group:
                                    int(t.get("quantity") or 0))
                 out.append({"entryTime": str(t.get("entryTime") or ""), "side": t.get("direction"),
                             "strike": t.get("strike"), "state": "closed", "gross": round(gross, 2),
-                            "net": round(gross - fees, 2), "locked": 0.0})
+                            "net": round(gross - fees, 2), "locked": 0.0, "paper": self.is_paper_trade(t)})
             p = e._position
             if p is not None and e._day == today:
                 qty, ltp = int(p.quantity or 0), float(p.premium or p.entry_premium or 0)
@@ -2016,16 +2044,28 @@ class Algo2Group:
                 out.append({"entryTime": str(p.entry_time or ""), "side": p.option_type, "strike": p.strike,
                             "state": p.execution_state, "gross": round(gross, 2),
                             "net": round(gross - est_charges(float(p.entry_premium or 0), ltp, qty), 2),
-                            "locked": round(float(p.entry_premium or 0) * qty, 2)})
+                            "locked": round(float(p.entry_premium or 0) * qty, 2),
+                            "paper": self.is_paper_trade({"dryRun": p.dry_run})})
         out.sort(key=lambda t: t["entryTime"])
         return out
+
+    def is_paper_trade(self, trade: Dict[str, Any]) -> bool:
+        """A first-3 PAPER trade taken while Algo 2 is LIVE (no money; decision only)."""
+        return bool(trade.get("dryRun")) and not self.dry_run
+
+    def first3_paper_ok(self, account: AccountId, today: str) -> bool:
+        """LIVE first-3 phase: a signal without money is still taken, as a PAPER trade."""
+        return (bool(self.cfg.first3_rule) and not self.dry_run
+                and len(self.account_trades_today(account, today)) < FIRST3_TRADES)
 
     def budget(self, account: AccountId, today: str) -> Dict[str, Any]:
         trades = self.account_trades_today(account, today)
         cap = float(self.cfg.virtual_capital or 0)
-        realised = sum(t["net"] for t in trades if t["state"] == "closed")
-        locked = sum(t["locked"] for t in trades if t["state"] != "closed")
+        real = [t for t in trades if not t["paper"]]
+        realised = sum(t["net"] for t in real if t["state"] == "closed")
+        locked = sum(t["locked"] for t in real if t["state"] != "closed")
         return {"capital": cap, "trades": len(trades), "open": sum(t["state"] != "closed" for t in trades),
+                "paper": len(trades) - len(real),
                 "realisedNet": round(realised, 2), "locked": round(locked, 2),
                 "free": round(cap + realised - locked, 2),
                 "active": cap > 0 and len(trades) >= FIRST3_TRADES}
@@ -2060,7 +2100,8 @@ class Algo2Group:
                 "only": f"all {tag.get(buy)} and avg >= 0 -> rest of day ONLY {tag.get(buy)} signals",
                 "flip": f"all {tag.get(OPPOSITE.get(buy))} and avg < 0 -> rest of day EVERY signal buys "
                         f"{tag.get(buy)}"}[mode]
-        legs = ", ".join(f"{tag.get(t['side'])} {t['entryTime'][:5]} {t['net']:+,.0f} ({t['state']})" for t in first)
+        legs = ", ".join(f"{tag.get(t['side'])} {t['entryTime'][:5]} {t['net']:+,.0f} "
+                         f"({t['state']}{', PAPER' if t['paper'] else ''})" for t in first)
         self.master._log(f"FIRST-3 RULE ({lead}): avg net Rs{avg:,.2f} [{legs}] -> {rule}", level="warn",
                          shared=True, telegram=(f"🧭 First-3 decision ({lead})\n{legs}\n"
                                                 f"Avg net: {base._rs(avg)}\n👉 {rule}"))
@@ -2199,6 +2240,10 @@ class Algo2Group:
                             reason = engine.funds_problem(local) or ""
                             if await engine.enter_atm(local, buy, reason):
                                 consumed = True
+                        if (engine._position is None and engine.funds_problem(local)
+                                and self.first3_paper_ok(account, today)):
+                            if await engine.enter_paper(local, buy, engine.funds_problem(local) or ""):
+                                consumed = True
                         if engine._position is not None or local.entry_attempts > 0:
                             consumed = True
                         elif local.note:
@@ -2240,10 +2285,11 @@ class Algo2Group:
             events = sorted((ev for e in self.slots[account] for ev in e._events),
                             key=lambda ev: float(ev.get("ts") or 0))[-60:]
             stats = dict(st.get("stats") or {})
-            stats.update({"todayTrades": len(trades),
-                          "todayPnl": round(sum(float(t.get("premiumPnl") or 0) for t in trades), 0),
-                          "todayR": round(sum(float(t.get("rMultiple") or 0) for t in trades), 2),
-                          "todayWins": sum(1 for t in trades if float(t.get("premiumPnl") or 0) > 0)})
+            real = [t for t in trades if not self.is_paper_trade(t)]
+            stats.update({"todayTrades": len(real), "todayPaperTrades": len(trades) - len(real),
+                          "todayPnl": round(sum(float(t.get("premiumPnl") or 0) for t in real), 0),
+                          "todayR": round(sum(float(t.get("rMultiple") or 0) for t in real), 2),
+                          "todayWins": sum(1 for t in real if float(t.get("premiumPnl") or 0) > 0)})
             accounts[account].update({
                 "position": positions[0] if positions else None, "positions": positions,
                 "todayTrades": trades, "stats": stats, "events": events,

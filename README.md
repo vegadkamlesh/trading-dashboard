@@ -525,7 +525,11 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     next signal, the average net P/L (estimated charges deducted, open trades at LTP) of those 3
     decides the rest of the day: all CE (or all PE) and avg ≥ 0 → only that side's signals;
     all one side and avg < 0 → every signal buys the opposite side (stop distance mirrored);
-    mixed → normal. Saved in `group.json` (`first3`).
+    mixed → normal. Saved in `group.json` (`first3`). In LIVE mode, if one of the first 3 cannot
+    be bought for lack of money (sizing or Dhan funds rejection), it is taken as a **PAPER**
+    trade on that account: it counts for the first-3 decision only and is left out of the
+    budget and real P&L. After the 3rd trade a signal without money is skipped.
+    Backtest 16–27 Nov with ₹10k real: 44 real + 15 paper trades, +₹25,397 vs +₹21,808 without.
   - **Virtual budget** (`virtual_capital` = 40,000, `fixed_lots` = 1): from the 4th trade, an
     entry is skipped when its premium exceeds ₹40k + today's closed net − open premium; the
     next signal after a trade frees money is taken. The real Dhan balance only needs to cover

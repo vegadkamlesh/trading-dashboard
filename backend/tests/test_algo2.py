@@ -1183,6 +1183,66 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         ctx = g.signal_ctx["NIFTY"]
         self.assertEqual((ctx["buySide"], ctx["flipDist"]), ("PUT", 40.0))   # 23520 - 15-min low 23480
 
+    async def test_first3_phase_without_money_takes_paper_trade_then_skips(self):
+        g, eng = self.group, self.engine
+        g.dry_run, eng.enabled, g.entry_accounts = False, True, ["master"]
+        g.cfg.first3_rule, g.cfg.allow_overlap, g.cfg.virtual_capital = True, True, 40000.0
+        today = algo_module.now_ist().date().isoformat()
+        eng._today_trades = [self.closed_trade("CALL", 100.0, "10:00:00"), self.closed_trade("PUT", 100.0, "10:01:00")]
+
+        async def prep(leg, s, exclude=None):
+            leg.strike, leg.security_id, leg.prepared_side = 23500.0, 7, s
+        entered = []
+
+        def no_money_enter(engine):
+            async def run(leg, s):
+                if not engine._is_dry():
+                    leg.status, leg.note = "skipped", "insufficient balance: Rs9,000 available"
+                    return
+                entered.append(engine.slot)
+                engine._day, engine._position = today, self.position(option_type=s, security_id=7, dry_run=True)
+            return run
+        patches = [p for e in g.slots["master"] for p in (
+            patch.object(e, "_enter", side_effect=no_money_enter(e)),
+            patch.object(e, "free_margin_from_algo1", new_callable=AsyncMock, return_value=False),
+            patch.object(e, "enter_atm", new_callable=AsyncMock, return_value=False), patch.object(e, "_log"))]
+        with patch.object(eng, "_prepare_contract", side_effect=prep), \
+                patch.object(engine_module.feed, "price", return_value=100.0), patch.object(g, "save_settings"):
+            for p in patches:
+                p.start()
+            try:
+                await g._dispatch("NIFTY", "CALL", self.v5_metrics())   # 3rd trade, no money -> PAPER
+                self.assertEqual(entered, [0])
+                self.assertFalse(eng._paper_entry)
+                b = g.budget("master", today)
+                self.assertEqual((b["trades"], b["paper"], b["locked"]), (3, 1, 0.0))
+                await g._dispatch("NIFTY", "CALL", self.v5_metrics())   # decided (mixed): no money -> skip
+                self.assertEqual(entered, [0])
+                self.assertEqual(g.first3["mode"], "normal")
+            finally:
+                for p in patches:
+                    p.stop()
+        eng._today_trades.append({**self.closed_trade("CALL", -5000.0, "10:05:00"), "dryRun": True})
+        self.assertEqual(eng._today_pnl(), (200.0, 2))   # paper P&L is not money
+
+    async def test_enter_paper_in_live_mode_never_reaches_the_broker(self):
+        g, eng = self.group, self.engine
+        g.dry_run, eng.enabled, eng._position, eng.cfg.fixed_lots = False, True, None, 1
+        leg = DayLeg("NIFTY", status="skipped", note="insufficient balance: Rs9,000", or_high=23515.5,
+                     or_low=23499.5, strike=23500.0, security_id=7, spot=23520.0,
+                     expiry="2026-11-17", prepared_side="CALL")
+        self.client.place_order = AsyncMock()
+        with patch.object(engine_module.feed, "price", return_value=100.0), \
+                patch.object(engine_module.feed, "age", return_value=0.1), \
+                patch.object(algo_module.feed, "price", return_value=100.0), \
+                patch.object(algo_module.feed, "age", return_value=0.1), \
+                patch.object(eng, "_log"), patch.object(eng, "_persist"):
+            self.assertTrue(await eng.enter_paper(leg, "CALL", leg.note))
+        self.assertTrue(eng._position.dry_run)
+        self.assertEqual(eng._position.execution_state, "open")
+        self.assertFalse(eng._paper_entry)
+        self.client.place_order.assert_not_awaited()
+
     async def test_fixed_lots_buys_exact_lots_only_when_balance_covers_premium(self):
         eng = self.engine
         eng.cfg.fixed_lots = 1
