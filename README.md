@@ -530,10 +530,16 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     trade on that account: it counts for the first-3 decision only and is left out of the
     budget and real P&L. After the 3rd trade a signal without money is skipped.
     Backtest 16–27 Nov with ₹10k real: 44 real + 15 paper trades, +₹25,397 vs +₹21,808 without.
-  - **Virtual budget** (`virtual_capital` = 40,000, `fixed_lots` = 1): from the 4th trade, an
-    entry is skipped when its premium exceeds ₹40k + today's closed net − open premium; the
-    next signal after a trade frees money is taken. The real Dhan balance only needs to cover
-    the 1-lot premium.
+  - **Virtual budget** (`virtual_capital` = 40,000 per lot): from the 4th trade, an
+    entry is skipped when its premium exceeds the budget + today's closed net − open premium; the
+    next signal after a trade frees money is taken. The real Dhan balance must also cover the
+    premium of today's lots.
+  - **Lots per day** (`max_day_lots` = 3, config v10): at the first tick of the day (09:15) each
+    account's Dhan balance sets that day's lots, 1 lot per `virtual_capital` (below ₹40k still 1
+    lot, ₹80k → 2, ₹1.2L+ → 3), capped at `max_day_lots`; every trade that day uses those lots and
+    the budget becomes lots × ₹40k. Saved in `group.json` (`dayPlan`); an unreadable balance
+    means 1 lot and a retry every minute. The plan and the day's rules go to Telegram
+    ("🌅 Algo 2 day plan"). 0 = off (then `fixed_lots` applies).
 - With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute
   as that exit** (exit 12:36:29 → next entry from 12:37:00; a touch in the exit minute is spent).

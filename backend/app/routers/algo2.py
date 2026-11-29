@@ -44,6 +44,7 @@ class ConfigPatch(BaseModel):
     first3_rule: Optional[bool] = None
     virtual_capital: Optional[float] = None
     fixed_lots: Optional[int] = None
+    max_day_lots: Optional[int] = None
     strike_mode: Optional[str] = None
     target_r: Optional[float] = None
     expiry_target_r: Optional[float] = None

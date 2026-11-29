@@ -520,7 +520,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.skip_expiry_eve, cfg.target_r, cfg.expiry_target_r, cfg.min_score,
-                          cfg.config_version), (True, 2.0, 1.0, 6, 9))   # then on to the v8 score
+                          cfg.config_version), (True, 2.0, 1.0, 6, engine_module.CONFIG_VERSION))   # then on to the v8 score
         persist.assert_called()
 
     async def test_stop_loss_exit_ends_entries_for_the_day(self):
@@ -680,7 +680,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.oi_velocity_spike, cfg.vwap_band_sd, cfg.min_score, cfg.trade_windows,
-                          cfg.max_hold_minutes, cfg.config_version), (10.0, 1.0, 6, "09:45-15:00", 0, 9))
+                          cfg.max_hold_minutes, cfg.config_version), (10.0, 1.0, 6, "09:45-15:00", 0, engine_module.CONFIG_VERSION))
         self.assertFalse(any((cfg.data_sl, cfg.stop_after_sl, cfg.partial_booking, cfg.trade_limit,
                               cfg.protective_sl)))
         persist.assert_called()
@@ -693,7 +693,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.oi_velocity_spike, cfg.min_score, cfg.data_sl, cfg.protective_sl,
-                          cfg.config_version), (12.0, 6, False, False, 9))
+                          cfg.config_version), (12.0, 6, False, False, engine_module.CONFIG_VERSION))
 
     async def test_v3_saved_config_disables_broker_protective_sl(self):
         saved = {**engine_module.asdict(self.engine.cfg), "config_version": 3, "protective_sl": True}
@@ -701,7 +701,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.engine, "_persist") as persist:
             self.engine._restore()
         self.assertFalse(self.engine.cfg.protective_sl)
-        self.assertEqual(self.engine.cfg.config_version, 9)
+        self.assertEqual(self.engine.cfg.config_version, engine_module.CONFIG_VERSION)
         persist.assert_called()
 
     async def test_v4_live_config_moves_to_v5_rules(self):
@@ -715,7 +715,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.indices, cfg.score_model, cfg.min_score, cfg.sl_candle_minutes, cfg.expiry_block,
-                          cfg.exit_time, cfg.config_version), (["NIFTY"], "v8", 6, 15, "10:45-11:45", "15:15", 9))
+                          cfg.exit_time, cfg.config_version), (["NIFTY"], "v8", 6, 15, "10:45-11:45", "15:15", engine_module.CONFIG_VERSION))
         self.assertTrue(cfg.first_touch_only and cfg.atm_fallback)
         self.assertFalse(cfg.max_affordable)   # v9: fixed 1 lot instead of max-affordable sizing
         self.assertTrue(all(cfg.conditions[k] for k in v5.model_features("v8")))
@@ -736,7 +736,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.score_model, cfg.min_score, cfg.config_version, cfg.skip_expiry_eve),
-                         ("v8", 6, 9, True))
+                         ("v8", 6, engine_module.CONFIG_VERSION, True))
         self.assertTrue(cfg.conditions["f10_wall_room"])
         persist.assert_called()
 
@@ -747,7 +747,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.engine, "_persist") as persist:
             self.engine._restore()
         cfg = self.engine.cfg
-        self.assertEqual((cfg.score_model, cfg.min_score, cfg.config_version), ("v8", 6, 9))
+        self.assertEqual((cfg.score_model, cfg.min_score, cfg.config_version), ("v8", 6, engine_module.CONFIG_VERSION))
         self.assertTrue(cfg.conditions["x_iv_rising"] and cfg.conditions["f19_bank_15m"])
         persist.assert_called()
 
@@ -1263,8 +1263,52 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         cfg = self.engine.cfg
         self.assertEqual((cfg.allow_overlap, cfg.first3_rule, cfg.virtual_capital, cfg.fixed_lots, cfg.strike_mode,
                           cfg.tbs_gate, cfg.depth200_gate, cfg.max_hold_minutes, cfg.trade_limit,
-                          cfg.config_version),
-                         (True, True, 40000.0, 1, "atm", True, False, 0, False, 9))
+                          cfg.max_day_lots, cfg.config_version),
+                         (True, True, 40000.0, 1, "atm", True, False, 0, False, 3, engine_module.CONFIG_VERSION))
+
+    async def test_day_plan_sets_lots_from_opening_balance_for_the_whole_day(self):
+        g, eng = self.group, self.engine
+        g.dry_run, g.entry_accounts = False, ["master"]
+        g.cfg.virtual_capital, g.cfg.max_day_lots = 40000.0, 3
+        now = algo_module.now_ist()
+        lot = engine_module.lot_size_for("NIFTY")
+        cases = [(10000.0, 1), (39999.0, 1), (40000.0, 1), (79999.0, 1), (80000.0, 2), (119999.0, 2),
+                 (120000.0, 3), (500000.0, 3)]
+        for balance, lots in cases:
+            g.day_plan = None
+            with patch.object(eng, "_balance", new_callable=AsyncMock, return_value=balance), \
+                    patch.object(g, "save_settings"), patch.object(eng, "_log") as log:
+                await g.plan_day(now)
+                await g.plan_day(now)   # same day: no new read, no second message
+            self.assertEqual(log.call_count, 1, balance)
+            self.assertIn("day plan", log.call_args.args[0])
+            self.assertEqual((g.trade_lots("master"), g.budget_capital("master")), (lots, 40000.0 * lots), balance)
+        # 3 lots for the day: every entry needs 3 lots of premium from the Dhan balance, else no trade
+        leg = DayLeg("NIFTY", option_ltp=100.0)
+        ok = await eng._size_position(leg, balance=300.0 * lot)
+        self.assertEqual((ok["lots"], ok["quantity"]), (3, 3 * lot))
+        self.assertEqual((await eng._size_position(leg, balance=300.0 * lot - 1))["lots"], 0)
+        g.cfg.max_day_lots = 2   # UI change applies at once, capped by the new max
+        self.assertEqual((g.trade_lots("master"), g.budget("master", now.date().isoformat())["capital"]),
+                         (2, 80000.0))
+        g.cfg.max_day_lots = 0   # off -> fixed_lots again
+        g.cfg.fixed_lots = 1
+        self.assertEqual((g.trade_lots("master"), g.budget_capital("master")), (1, 40000.0))
+
+    async def test_day_plan_unreadable_balance_uses_one_lot_and_retries(self):
+        g, eng = self.group, self.engine
+        g.dry_run, g.entry_accounts = False, ["master"]
+        g.cfg.virtual_capital, g.cfg.max_day_lots = 40000.0, 3
+        now = algo_module.now_ist()
+        with patch.object(eng, "_balance", new_callable=AsyncMock, side_effect=RuntimeError("token")), \
+                patch.object(g, "save_settings"), patch.object(eng, "_log"):
+            await g.plan_day(now)
+        self.assertEqual(g.trade_lots("master"), 1)
+        g._plan_retry_at = 0.0
+        with patch.object(eng, "_balance", new_callable=AsyncMock, return_value=130000.0), \
+                patch.object(g, "save_settings"), patch.object(eng, "_log"):
+            await g.plan_day(now)
+        self.assertEqual(g.trade_lots("master"), 3)
 
     async def test_breakout_history_records_skip_and_outcome(self):
         hist = self.group.history

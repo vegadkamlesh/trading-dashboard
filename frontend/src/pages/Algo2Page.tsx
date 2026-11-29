@@ -32,7 +32,7 @@ type Algo2Position = AlgoPosition & {
   t1Time: string | null; heldSeconds: number; holdLimitSeconds: number; slot?: number;
 };
 
-interface Budget { capital: number; trades: number; open: number; realisedNet: number; locked: number; free: number; active: boolean }
+interface Budget { capital: number; trades: number; open: number; realisedNet: number; locked: number; free: number; active: boolean; lots?: number; openingBalance?: number | null }
 
 interface First3 {
   day: string; decided: boolean; taken?: number; need?: number; time?: string; account?: Account; avg?: number;
@@ -287,6 +287,7 @@ function AccountCard({ account, a }: { account: Account; a: AccountState }) {
       {a.lastError && <p className="mb-2 text-xs text-rose-300">{a.lastError}</p>}
       {a.brokerSyncError && <p className="mb-2 text-xs text-amber-300">Broker sync: {a.brokerSyncError}</p>}
       {b && b.capital > 0 && <p className="mb-2 text-xs text-slate-400">
+        {b.lots != null && <>Today {b.lots} lot{b.lots > 1 ? "s" : ""}{b.openingBalance != null && ` (opening balance ${rs(b.openingBalance)})`}{" · "}</>}
         Budget {rs(b.capital)}: free <span className={tone(b.free)}>{rs(b.free)}</span> · today net {rs(b.realisedNet)} · open premium {rs(b.locked)}
         {" · "}{b.active ? "budget check ON" : `first 3 trades always taken (${b.trades}/3)`}
       </p>}
@@ -435,8 +436,9 @@ function TradesPanel({ st }: { st: Algo2Status }) {
 }
 
 const NUM_FIELDS: Array<[string, string, number]> = [
-  ["virtual_capital", "Virtual budget Rs (after first 3, 0 = off)", 1000],
-  ["fixed_lots", "Fixed lots (0 = auto size)", 1],
+  ["virtual_capital", "Virtual budget Rs per lot (after first 3, 0 = off)", 1000],
+  ["max_day_lots", "Max lots/day (1 lot per budget Rs of opening balance, 0 = off)", 1],
+  ["fixed_lots", "Fixed lots (0 = auto size; ignored when max lots/day is on)", 1],
   ["max_trades", "Max trades / day (only if limit ON)", 1],
   ["max_hold_minutes", "Hold limit (min, 0 = off)", 1],
   ["status_report_minutes", "Status report every (min, 0 = off)", 1],
@@ -575,7 +577,8 @@ function ExitRulesCard({ st }: { st: Algo2Status }) {
     `Time exit: ${c.exit_time} (before Dhan INTRADAY auto square-off). New entries till ${c.entry_cutoff}, windows ${c.trade_windows}.`,
     `Trades: ${c.trade_limit ? `max ${c.max_trades}/day` : "no daily limit"}, ${c.allow_overlap ? "overlap ON — new signals enter while earlier trades are open (max 10 per account)" : "one at a time — next only after the previous one closes"}${c.stop_after_sl ? "; after any stop-loss exit no more trades today" : ""}${c.stop_after_loss ? "; after any loss no more trades today" : ""}.`,
     c.first3_rule ? "First-3 rule: first 3 trades always taken (no money in the Dhan account → PAPER trade, counts only for the decision); then all same side + avg ≥ 0 → only that side, all same side + avg < 0 → every signal buys the opposite side, mixed → normal." : "First-3 rule: OFF.",
-    Number(c.virtual_capital) > 0 ? `Virtual budget: Rs${Number(c.virtual_capital).toLocaleString("en-IN")} + today's net − open premium; from the 4th trade a signal is skipped if 1 entry costs more than this, and resumes once an exit frees budget.` : "Virtual budget: OFF.",
+    Number(c.virtual_capital) > 0 && Number(c.max_day_lots) > 0 ? `Lots per day: at 09:15 the Dhan balance sets the day's lots — 1 lot per Rs${Number(c.virtual_capital).toLocaleString("en-IN")} (below that still 1 lot), max ${c.max_day_lots}; every trade that day uses those lots.` : "Lots per day: OFF.",
+    Number(c.virtual_capital) > 0 ? `Virtual budget: Rs${Number(c.virtual_capital).toLocaleString("en-IN")}${Number(c.max_day_lots) > 0 ? " × today's lots" : ""} + today's net − open premium; from the 4th trade a signal is skipped if 1 entry costs more than this (or than the Dhan balance), and resumes once an exit frees budget.` : "Virtual budget: OFF.",
     `Priority over Algo 1: ${c.priority_over_algo1 ? "ON — if Algo 1's open LIVE trade leaves too little balance, Algo 1 is exited at market and Algo 2 enters as soon as that SELL fills" : "OFF — Algo 2 skips the signal when balance is short"}.`,
   ];
   return (

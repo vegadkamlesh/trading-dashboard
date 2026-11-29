@@ -89,7 +89,7 @@ CONDITIONS: List[Tuple[str, str]] = [
     ("vix", "India VIX stable (< 3% intraday move against)"),
 ]
 GATE_CONDITIONS = frozenset({"news", "time_window", "heavyweight_divergence", "vix"})   # always required (classic)
-CONFIG_VERSION = 9   # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
+CONFIG_VERSION = 10  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v3: score >= 7, 09:45-15:00, 2R full exit, optional rules off
 #                      v4: software-only stop; Dhan mishandled Algo 2 protective SL-M orders
 #                      v5: NIFTY-only 24-feature score >= 17, VIX gate, expiry 10:45-11:45 block,
@@ -98,6 +98,7 @@ CONFIG_VERSION = 9   # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v7: lean 7-condition score >= 5 (VIX inverted), paper mode once on upgrade
 #                      v8: v7 + ATM IV point, score >= 6/8, paper mode once on upgrade
 #                      v9: overlap + first-3 rule + Rs 40k virtual budget, TBS only, ATM 1 lot (2026-11-29)
+#                      v10: lots per day from the opening balance, 1 per Rs 40k, max 3 (2026-11-29)
 SCORE_MODELS = ("classic", "v5", "v7", "v8")
 FEATURE_MODELS = ("v5", "v7", "v8")   # models built on score_v5 features, gates and the 15-min candle stop
 MAX_SLOTS = 10        # open positions per account when allow_overlap is on (one engine per position)
@@ -172,6 +173,9 @@ class Algo2Config(AlgoConfig):
     first3_rule: bool = False         # first 3 trades decide the day: same side + avg>=0 only that side, avg<0 flip
     virtual_capital: float = 0.0      # >0: after the first 3 trades, entry needs this + today's net - open premium
     fixed_lots: int = 0               # >0: always exactly this many lots (real balance must cover 100% of premium)
+    # >0 (with virtual_capital): lots per trade for the whole day = Dhan balance at the open // virtual_capital,
+    # at least 1 and at most this; the budget becomes lots x virtual_capital. Overrides fixed_lots.
+    max_day_lots: int = 0
     atm_fallback: bool = True         # ITM unaffordable / funds-rejected -> buy the ATM strike at once
     strike_mode: str = "itm"          # "itm" = strike nearest target_delta; "atm" = strike nearest spot
     config_version: int = 3
@@ -281,19 +285,20 @@ class Algo2Engine(AlgoEngine):
         super()._log(msg, level, notification, **extra)
 
     async def _size_position(self, leg: DayLeg, balance: Optional[float] = None) -> Dict[str, Any]:
-        if self.cfg.fixed_lots <= 0:
+        lots = self._group_ref.trade_lots(self.account_id)
+        if lots <= 0:
             return await super()._size_position(leg, balance)
         lot = lot_size_for(leg.index_key)
         premium = leg.option_ltp or 0.0
         balance = await self._balance() if balance is None else balance
-        lots = int(self.cfg.fixed_lots)
         need = premium * lot * lots
         ok = premium > 0 and balance >= need
+        source = "today's lots" if self.cfg.max_day_lots > 0 and self.cfg.virtual_capital > 0 else "fixed"
         return {
             "lots": lots if ok else 0, "quantity": lots * lot if ok else 0, "lotSize": lot,
             "premiumPerLot": round(premium * lot, 2), "riskPerLot": round(premium * lot, 2),
             "balance": round(balance, 2), "riskLots": lots, "cashLots": lots,
-            "reason": (f"fixed {lots} lot(s): premium Rs{need:,.0f}, broker balance Rs{balance:,.0f}" if ok else
+            "reason": (f"{source} {lots} lot(s): premium Rs{need:,.0f}, broker balance Rs{balance:,.0f}" if ok else
                        f"insufficient balance: Rs{balance:,.0f} available, {lots} lot(s) of premium "
                        f"cost Rs{need:,.0f}"),
         }
@@ -419,6 +424,11 @@ class Algo2Engine(AlgoEngine):
             self.cfg.tbs_gate, self.cfg.depth200_gate, self.cfg.max_hold_minutes = True, False, 0
             self.cfg.trade_limit = self.cfg.stop_after_sl = self.cfg.stop_after_loss = False
             self.cfg.max_affordable = False
+            self.cfg.config_version = CONFIG_VERSION
+            self._persist()
+        if version < 10 and self.slot == 0:
+            # One-time: lots per day from the opening balance, 1 lot per Rs 40k, max 3 (owner request 2026-11-29).
+            self.cfg.max_day_lots = 3
             self.cfg.config_version = CONFIG_VERSION
             self._persist()
 
@@ -973,6 +983,9 @@ def validate_algo2_config(cfg: Dict[str, Any]) -> None:
     fl = cfg.get("fixed_lots")
     if isinstance(fl, bool) or not isinstance(fl, int) or not 0 <= fl <= 50:
         raise HTTPException(400, "fixed_lots must be an integer between 0 (off) and 50")
+    dl = cfg.get("max_day_lots")
+    if isinstance(dl, bool) or not isinstance(dl, int) or not 0 <= dl <= 50:
+        raise HTTPException(400, "max_day_lots must be an integer between 0 (off) and 50")
     for name in ("target_r", "expiry_target_r"):
         positive(name, 10)
     try:
@@ -1133,6 +1146,8 @@ class Algo2Group:
         self.signal_day: Optional[str] = None
         self.signal_count = 0
         self.first3: Optional[Dict[str, Any]] = None   # today's first-3 decision (first3_rule)
+        self.day_plan: Optional[Dict[str, Any]] = None  # today's opening balance -> lots per account (max_day_lots)
+        self._plan_retry_at = 0.0
         self._load_settings()
         self.items: Dict[AccountId, Algo2Engine] = {a: Algo2Engine(self, a) for a in ACCOUNT_IDS}
         # items[a] is slot 1; extra slots each hold one more overlapping position (allow_overlap).
@@ -1187,12 +1202,15 @@ class Algo2Group:
         self.signal_count = int(data.get("signalCount") or 0)
         first3 = data.get("first3")
         self.first3 = first3 if isinstance(first3, dict) and first3.get("day") else None
+        plan = data.get("dayPlan")
+        self.day_plan = plan if isinstance(plan, dict) and plan.get("day") else None
 
     def save_settings(self) -> None:
         tmp = self.settings_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"dryRun": self.dry_run, "enabled": self.enabled, "accounts": list(self.entry_accounts),
                        "signalDay": self.signal_day, "signalCount": self.signal_count, "first3": self.first3,
+                       "dayPlan": self.day_plan,
                        "savedDay": base.now_ist().date().isoformat(), "configVersion": CONFIG_VERSION}, fh, indent=2)
         os.replace(tmp, self.settings_path)
 
@@ -1673,6 +1691,10 @@ class Algo2Group:
         if not self._data_needed(now):
             return
         today = now.date()
+        try:
+            await self.plan_day(now)
+        except Exception:  # noqa: BLE001 - the day plan must never stop the signal loop
+            logger.exception("Algo 2 day plan failed")
         indices = [k for k in self.cfg.indices if get_index(k)]
         for key in indices:
             feed.subscribe(get_index(key).sec_id, "IDX_I")
@@ -2058,14 +2080,103 @@ class Algo2Group:
         return (bool(self.cfg.first3_rule) and not self.dry_run
                 and len(self.account_trades_today(account, today)) < FIRST3_TRADES)
 
+    # ------------------------------------------------ lots per day (max_day_lots)
+    def balance_lots_on(self) -> bool:
+        return float(self.cfg.virtual_capital or 0) > 0 and int(self.cfg.max_day_lots or 0) > 0
+
+    def _plan_row(self, account: AccountId) -> Optional[Dict[str, Any]]:
+        plan = self.day_plan or {}
+        if plan.get("day") != now_ist().date().isoformat():
+            return None
+        return (plan.get("accounts") or {}).get(account)
+
+    def trade_lots(self, account: AccountId) -> int:
+        """Lots per trade today: opening balance // virtual_capital (1..max_day_lots), else fixed_lots (0 = auto)."""
+        if not self.balance_lots_on():
+            return int(self.cfg.fixed_lots or 0)
+        row = self._plan_row(account) or {}
+        return max(1, min(int(self.cfg.max_day_lots), int(row.get("byBalance") or 1)))
+
+    def budget_capital(self, account: AccountId) -> float:
+        cap = float(self.cfg.virtual_capital or 0)
+        return cap * self.trade_lots(account) if self.balance_lots_on() else cap
+
+    async def plan_day(self, now: datetime) -> None:
+        """Once a day at the first tick (09:15): read each account's Dhan balance, fix today's lots, send the plan."""
+        if not self.balance_lots_on():
+            return
+        today = now.date().isoformat()
+        fresh = not self.day_plan or self.day_plan.get("day") != today
+        if fresh:
+            self.day_plan = {"day": today, "time": now.strftime("%H:%M:%S"), "accounts": {}}
+        rows = self.day_plan["accounts"]
+        todo = [a for a in self.entry_accounts if (a == "master" or all(account_credentials(a)))
+                and (rows.get(a) or {}).get("balance") is None]
+        if not todo or (not fresh and time.time() < self._plan_retry_at):
+            return
+        cap = float(self.cfg.virtual_capital)
+        for account in todo:
+            with account_scope(account):
+                try:
+                    balance: Optional[float] = await self.items[account]._balance()
+                except Exception:  # noqa: BLE001 - 1 lot until the balance can be read
+                    balance = None
+            had = rows.get(account)
+            rows[account] = {"balance": None if balance is None else round(balance, 2),
+                             "byBalance": max(1, int(balance // cap)) if balance is not None else 1}
+            if had is not None and balance is not None:
+                self.master._log(f"Day plan: {account} balance now read Rs{balance:,.0f} -> "
+                                 f"{self.trade_lots(account)} lot(s) per trade today", level="warn", shared=True)
+        self._plan_retry_at = time.time() + 60
+        self.save_settings()
+        if fresh:
+            self.master._log(self.day_plan_text(now), level="info", shared=True)
+
+    def day_plan_text(self, now: datetime) -> str:
+        c = self.cfg
+        cap = float(c.virtual_capital or 0)
+        tag = {"master": "Master", "child": "Child"}
+
+        def rs(x: float) -> str:
+            return f"Rs{x:,.0f}"
+        lines = [f"🌅 Algo 2 day plan {now.strftime('%d-%b')} ({'PAPER' if self.dry_run else 'LIVE'})"]
+        for account in self.entry_accounts:
+            row = self._plan_row(account)
+            if row is None:
+                continue
+            bal, lots = row.get("balance"), self.trade_lots(account)
+            low = f" (below {rs(cap)}: trade only if premium fits)" if bal is not None and bal < cap else ""
+            lines.append(f"{tag.get(account, account)}: balance {rs(bal) if bal is not None else 'NOT READ'} "
+                         f"-> {lots} lot | budget {rs(self.budget_capital(account))}{low}")
+        key = next((k for k in c.indices if get_index(k)), "NIFTY")
+        gates = " + ".join(g for g, on in (("TBS", c.tbs_gate), ("200-depth", c.depth200_gate)) if on) or "no gate"
+        lines += [
+            f"Lots: 1 per {rs(cap)} of opening balance, max {c.max_day_lots} (fixed for the day)",
+            f"Entry: {key} 5-min breakout + {gates} | {c.strike_mode.upper()} | "
+            f"overlap {'ON (max ' + str(MAX_SLOTS) + '/account)' if c.allow_overlap else 'OFF'}",
+            f"Time: entries {c.trade_windows} | expiry block {c.expiry_block or 'OFF'} | exit {c.exit_time}",
+            f"Exit: SL {c.sl_candle_minutes}-min candle | target {self.target_r_for(key, now):g}R today"
+            + (f" | hold {c.max_hold_minutes} min" if c.max_hold_minutes else ""),
+        ]
+        if c.first3_rule:
+            lines.append("First-3: first 3 trades always (no money -> PAPER); then all same side avg>=0 -> only "
+                         "that side, avg<0 -> flip, mixed -> normal")
+        lines.append("After 3: trade only if budget + Dhan balance cover the lots, else skip till an exit frees money")
+        stops = [n for n, on in (("trade limit", c.trade_limit), ("stop after SL", c.stop_after_sl),
+                                 ("stop after loss", c.stop_after_loss)) if on]
+        lines.append(f"Day stops: {', '.join(stops) if stops else 'none (trades all day)'}")
+        return "\n".join(lines)
+
     def budget(self, account: AccountId, today: str) -> Dict[str, Any]:
         trades = self.account_trades_today(account, today)
-        cap = float(self.cfg.virtual_capital or 0)
+        cap = self.budget_capital(account)
         real = [t for t in trades if not t["paper"]]
         realised = sum(t["net"] for t in real if t["state"] == "closed")
         locked = sum(t["locked"] for t in real if t["state"] != "closed")
+        row = self._plan_row(account) if self.balance_lots_on() else None
         return {"capital": cap, "trades": len(trades), "open": sum(t["state"] != "closed" for t in trades),
-                "paper": len(trades) - len(real),
+                "paper": len(trades) - len(real), "lots": self.trade_lots(account) or 1,
+                "openingBalance": (row or {}).get("balance"),
                 "realisedNet": round(realised, 2), "locked": round(locked, 2),
                 "free": round(cap + realised - locked, 2),
                 "active": cap > 0 and len(trades) >= FIRST3_TRADES}
@@ -2209,7 +2320,7 @@ class Algo2Group:
                 return
             if self.cfg.virtual_capital > 0:
                 b = self.budget(account, today)
-                lots = self.cfg.fixed_lots if self.cfg.fixed_lots > 0 else 1
+                lots = self.trade_lots(account) or 1
                 need = premium_now * lot_size_for(key) * lots
                 if b["active"] and need > b["free"]:
                     self._skip(key, buy, m, f"Rs{b['capital']:,.0f} budget - free Rs{b['free']:,.0f} "
