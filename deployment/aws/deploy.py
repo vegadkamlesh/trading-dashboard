@@ -21,6 +21,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 import boto3
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError, WaiterError
 from dotenv import dotenv_values
 
@@ -1919,7 +1920,9 @@ def refresh_dhan_token(profile: str, stack: str, restart_server: bool) -> None:
     if not STACK_NAME.fullmatch(stack):
         raise ValueError("Invalid stack name")
     session = boto3.Session(profile_name=profile, region_name=REGION)
-    response = session.client("lambda").invoke(
+    # Dhan allows one token per 2 minutes: wait the full Lambda timeout and never auto-retry the invoke.
+    lambda_client = session.client("lambda", config=BotoConfig(read_timeout=150, retries={"total_max_attempts": 1}))
+    response = lambda_client.invoke(
         FunctionName=f"{stack}-token-refresh", Payload=json.dumps({"force": True}).encode(),
     )
     result = json.loads(response["Payload"].read() or b"null")
