@@ -938,15 +938,21 @@ class CloudHelpersTest(unittest.TestCase):
         self.assertNotIn("new-m", notify.call_args.args[0])
         self.assertIn("PROBLEM", notify.call_args.args[0])
 
-    def test_token_refresh_skips_weekends_and_holidays(self):
+    def test_token_refresh_runs_on_weekends_and_holidays(self):
         tz = ZoneInfo("Asia/Kolkata")
         fake_now = Mock(wraps=datetime)
+        ssm = Mock()
+        ssm.get_parameter.return_value = {"Parameter": {"Value": "{}"}}
+        env = {"DHAN_PARAMETER": "/s/dhan", "TOTP_PARAMETER": "/s/dhan-totp", "TELEGRAM_PARAMETER": "/s/telegram"}
         for day in (datetime(2026, 11, 21, 7, tzinfo=tz), datetime(2026, 11, 24, 7, tzinfo=tz)):
             fake_now.now.return_value = day
-            with self.subTest(day=day), patch.object(token_refresh, "datetime", fake_now), \
-                    patch.object(token_refresh.boto3, "client") as client:
-                self.assertEqual(token_refresh.handler({}, None), {"skipped": True})
-                client.assert_not_called()
+            with self.subTest(day=day), patch.dict("os.environ", env), \
+                    patch.object(token_refresh, "datetime", fake_now), \
+                    patch.object(token_refresh.boto3, "client", return_value=ssm), \
+                    patch.object(token_refresh, "refresh", return_value=({}, {"master": "OK"})) as refresh, \
+                    patch.object(token_refresh, "notify"):
+                self.assertEqual(token_refresh.handler({}, None), {"ok": True, "accounts": ["master"]})
+                refresh.assert_called_once()
 
     def test_boot_sync_replaces_only_dhan_keys(self):
         text = "APP_FAST_ORDERS=true\nDHAN_ACCESS_TOKEN=old\nTELEGRAM_CHAT_ID=-1\n"

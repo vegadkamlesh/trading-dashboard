@@ -116,8 +116,10 @@ Stop the local backend first: never run two engines against one Dhan account.
 
 ### Automatic daily Dhan token (TOTP)
 
-Dhan tokens last 24 hours. The `<stack>-token-refresh` Lambda runs Monday to
-Friday at 07:00 IST (NSE holidays skipped). It logs in with Dhan's TOTP API
+Dhan tokens last 24 hours. The `<stack>-token-refresh` Lambda runs every day
+at 07:00 IST, weekends and NSE holidays included, so a manually started server
+can be tested on non-trading days (the server itself still auto-starts only on
+trading days). It logs in with Dhan's TOTP API
 (`auth.dhan.co/app/generateAccessToken`), checks each token with `/v2/profile`,
 writes only the token keys into `/<stack>/dhan` and posts the result to Telegram
 (never the token). An account that fails keeps its old token; the run raises

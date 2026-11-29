@@ -1,4 +1,4 @@
-"""Generate fresh 24-hour Dhan access tokens every trading morning using Dhan TOTP login.
+"""Generate fresh 24-hour Dhan access tokens every morning (weekends/holidays too) using Dhan TOTP login.
 
 Reads the PIN/TOTP secrets from an encrypted parameter only this function may read, updates
 just the token keys in the dashboard's Dhan parameter and reports the result to Telegram.
@@ -22,7 +22,6 @@ from zoneinfo import ZoneInfo
 import boto3
 
 from alerts import send_message
-from market_holidays import is_trading_holiday
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -124,9 +123,7 @@ def refresh(totp_config: dict, current: dict, accounts=None, generate=generate_t
 def handler(event, _context):
     event = event if isinstance(event, dict) else {}
     now = datetime.now(IST)
-    if not event.get("force") and (now.weekday() >= 5 or is_trading_holiday(now.date())):
-        logger.info("Skipping token refresh on a non-trading day %s", now.date())
-        return {"skipped": True}
+    # Runs every day: weekend/holiday tokens are used for testing with the server started manually.
     ssm = boto3.client("ssm")
     dhan_name, totp_name = os.environ["DHAN_PARAMETER"], os.environ["TOTP_PARAMETER"]
     totp_config = json.loads(ssm.get_parameter(Name=totp_name, WithDecryption=True)["Parameter"]["Value"])

@@ -718,9 +718,9 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-token-refresh"
-      Description: Generate fresh Dhan tokens Monday to Friday at 07:00 India time (holidays skipped).
+      Description: Generate fresh Dhan tokens every day at 07:00 India time (weekends and holidays too).
       State: !If [AutomationOn, ENABLED, DISABLED]
-      ScheduleExpression: "cron(0 7 ? * MON-FRI *)"
+      ScheduleExpression: "cron(0 7 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
       FlexibleTimeWindow:
         Mode: "OFF"
