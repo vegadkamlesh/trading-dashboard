@@ -40,6 +40,11 @@ class ConfigPatch(BaseModel):
     skip_expiry_eve: Optional[bool] = None
     tbs_gate: Optional[bool] = None
     depth200_gate: Optional[bool] = None
+    allow_overlap: Optional[bool] = None
+    first3_rule: Optional[bool] = None
+    virtual_capital: Optional[float] = None
+    fixed_lots: Optional[int] = None
+    strike_mode: Optional[str] = None
     target_r: Optional[float] = None
     expiry_target_r: Optional[float] = None
     max_lots: Optional[int] = None
@@ -123,9 +128,11 @@ async def panic_exit(_session: str = Depends(require_session),
 async def reconcile(_session: str = Depends(require_session),
                     _csrf: None = Depends(require_csrf)) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
-    for account, engine in group.items.items():
+    for account, engine in group.all_engines():
+        if engine.slot and engine._position is None:
+            continue
         with account_scope(account):
-            out[account] = await engine.reconcile()
+            out[account if not engine.slot else f"{account}#{engine.slot + 1}"] = await engine.reconcile()
     return {"ok": True, "reconcile": out, "status": group.status()}
 
 

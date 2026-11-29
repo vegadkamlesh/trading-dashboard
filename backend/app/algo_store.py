@@ -36,8 +36,9 @@ def base_dir() -> str:
 
 
 class AlgoStore:
-    def __init__(self, directory: str | None = None) -> None:
+    def __init__(self, directory: str | None = None, state_file: str = "state.json") -> None:
         self.dir = directory or _BASE
+        self.state_file = state_file
         self._ensure()
 
     def _ensure(self) -> None:
@@ -51,17 +52,17 @@ class AlgoStore:
 
     # ---------------- state ----------------
     def save_state(self, state: Dict[str, Any]) -> None:
-        tmp = self._path("state.json.tmp")
+        tmp = self._path(self.state_file + ".tmp")
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(state, fh, indent=2, default=str)
-            os.replace(tmp, self._path("state.json"))
+            os.replace(tmp, self._path(self.state_file))
         except OSError as exc:
             logger.warning("Failed to persist algo state: %s", exc)
             raise
 
     def load_state(self) -> Optional[Dict[str, Any]]:
-        path = self._path("state.json")
+        path = self._path(self.state_file)
         if not os.path.exists(path):
             return None
         try:

@@ -507,7 +507,7 @@ The 24-feature v5 score stays selectable (`score_model: "v5"`). Missing data ear
 | 2 | **Software-only stop:** the app checks live index-spot ticks and sends a MARKET exit when the candle stop is hit. Algo 2 does not submit a broker protective SL order because Dhan converted its SL-M SELL into an immediately marketable LIMIT order. This stop depends on the app and live feed running; it cannot protect the position during an app/feed outage. |
 | 3 | **Target = 2R** (2 × candle stop distance on spot) → full exit; **1R on expiry day** (`target_r` / `expiry_target_r`). Optional (OFF): OI-wall target, 70% partial booking with stop → cost and VWAP / T2 trail. |
 | 4 | Data SL (OFF by default): same-side OI velocity > 0 and ≥ 10 pp ahead of the other side (OI trap) → exit. |
-| 5 | Hold-time rule (`max_hold_minutes`, **live = 15** since 27-Nov-2026): target/stop not reached in N min → MARKET exit attempt, reason `HOLD_<N>M`, even if index data is stale; the next breakout can then be taken. Broker availability and fills are not guaranteed. 7-day Rule G backtest: 15 min +₹12,544 (71 trades) vs no limit +₹18,007 (28), but ex-19-Nov +₹9,023 vs +₹6,059. |
+| 5 | Hold-time rule (`max_hold_minutes`, **live = 0 / OFF** since 29-Nov-2026; was 15 from 27-Nov): when N > 0, target/stop not reached in N min → MARKET exit attempt, reason `HOLD_<N>M`. Now every trade runs until SL, target or 15:15. |
 | 6 | **15:15 time exit** if neither SL nor target hit (before Dhan's ~15:18 INTRADAY auto square-off). |
 | 7 | Optional ₹ profit / loss exits (`profit_target_rs`, `stop_loss_rs`). |
 
@@ -515,7 +515,22 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
 
 ### Algo 2: trade count
 
-- **No daily trade limit** by default (`trade_limit` OFF), but only **one position at a time**:
+- **Live since 29-Nov-2026 (config v9): overlap + first-3 rule + ₹40k virtual budget**, ATM, 1 lot,
+  TBS gate only (200-depth gate OFF), no daily trade limit, no stop-after-loss.
+  - **Overlap** (`allow_overlap`): a new signal is taken while other trades are open; each open
+    trade is a separate "slot" (up to 10 per account, `state-slotN.json`) and must be on a
+    different contract (a held strike is skipped for the next-nearest one). Still no entry in
+    the minute of an exit.
+  - **First-3 rule** (`first3_rule`): the first 3 trades of the day are always taken. At the
+    next signal, the average net P/L (estimated charges deducted, open trades at LTP) of those 3
+    decides the rest of the day: all CE (or all PE) and avg ≥ 0 → only that side's signals;
+    all one side and avg < 0 → every signal buys the opposite side (stop distance mirrored);
+    mixed → normal. Saved in `group.json` (`first3`).
+  - **Virtual budget** (`virtual_capital` = 40,000, `fixed_lots` = 1): from the 4th trade, an
+    entry is skipped when its premium exceeds ₹40k + today's closed net − open premium; the
+    next signal after a trade frees money is taken. The real Dhan balance only needs to cover
+    the 1-lot premium.
+- With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute
   as that exit** (exit 12:36:29 → next entry from 12:37:00; a touch in the exit minute is spent).
   Backtest 16–27 Nov: 15-min rule +₹11,438 without vs +₹3,704 with same-minute re-entry.

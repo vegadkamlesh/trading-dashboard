@@ -537,10 +537,16 @@ class DhanClient:
         return data
 
     async def _cached_read(self, path: str, *, fresh: bool = False) -> Any:
+        requested_at = time.monotonic()
         async with self._read_locks.setdefault(path, asyncio.Lock()):
             cached = self._read_cache.get(path)
             if not fresh and cached and time.monotonic() - cached[0] < 1.0:
                 return deepcopy(cached[1])
+            # A read that STARTED after this caller asked is fresh for it too (several Algo 2 slots
+            # reconcile at once; they share one broker call instead of hitting the rate limit).
+            if fresh and cached and cached[0] >= requested_at:
+                return deepcopy(cached[1])
+            started = time.monotonic()
             try:
                 result = await self._request("GET", path)
                 if path in {"/positions", "/orders", "/super/orders"}:
@@ -570,7 +576,7 @@ class DhanClient:
                 self._read_cache.pop(path, None)
                 self._read_errors[path] = exc.error_message
                 raise
-            self._read_cache[path] = (time.monotonic(), result)
+            self._read_cache[path] = (started, result)
             self._observed_at[path] = time.time()
             self._read_errors.pop(path, None)
             return deepcopy(result)

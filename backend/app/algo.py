@@ -516,6 +516,10 @@ class AlgoEngine:
         async with self._execution_lock:
             return await self._reconcile_locked()
 
+    def _managed_elsewhere(self, security_id: str) -> bool:
+        """True when another engine of this account tracks ``security_id`` (not an untracked holding)."""
+        return False
+
     def _subscribe_tracked(self) -> None:
         for key in self.cfg.indices:
             inst = get_index(key)
@@ -882,7 +886,7 @@ class AlgoEngine:
         else:
             self._broker_net_qty = None
             for sid, qty in net.items():
-                if qty > 0:
+                if qty > 0 and not self._managed_elsewhere(sid):
                     self._log(
                         f"Reconcile: untracked position {sid} x{qty} found at Dhan "
                         f"- NOT managed by algo. Please square off manually if unwanted.",

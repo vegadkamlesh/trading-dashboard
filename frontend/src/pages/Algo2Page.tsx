@@ -29,11 +29,28 @@ interface NewsEvent { id: string; date: string; time?: string | null; name: stri
 
 type Algo2Position = AlgoPosition & {
   t1Spot: number | null; t1Done: boolean; t1Pending: boolean; t1Qty: number; t1Premium: number | null;
-  t1Time: string | null; heldSeconds: number; holdLimitSeconds: number;
+  t1Time: string | null; heldSeconds: number; holdLimitSeconds: number; slot?: number;
+};
+
+interface Budget { capital: number; trades: number; open: number; realisedNet: number; locked: number; free: number; active: boolean }
+
+interface First3 {
+  day: string; decided: boolean; taken?: number; need?: number; time?: string; account?: Account; avg?: number;
+  mode?: "normal" | "only" | "flip"; side?: "CALL" | "PUT" | null;
+  trades?: Array<{ entryTime: string; side: string; net: number; state: string }>;
+}
+
+const first3Text = (f: First3) => {
+  const ce = (s?: string | null) => (s === "CALL" ? "CE" : s === "PUT" ? "PE" : "");
+  if (!f.decided) return `First-3 rule: ${f.taken ?? 0}/${f.need ?? 3} trades taken — all of them are taken, then the 4th signal decides the day.`;
+  const rule = f.mode === "only" ? `only ${ce(f.side)} signals traded rest of day`
+    : f.mode === "flip" ? `every signal buys ${ce(f.side)} rest of day (flip)` : "mixed CE/PE → every signal trades its own side";
+  return `First-3 decided ${f.time} (${f.account}): avg net ${n(f.avg ?? 0)} → ${rule}.`;
 };
 
 interface AccountState {
   enabled: boolean; phase: string; phaseLabel: string; position: Algo2Position | null; nextActions: string[];
+  positions?: Algo2Position[]; budget?: Budget | null;
   todayTrades: AlgoTrade[]; stats: { todayTrades: number; todayPnl: number; weekPnl: number; allTimePnl: number } | null;
   lastError: string | null; brokerSyncError: string | null; brokerNetQty: number | null; paperBalance: number | null;
   events: AlgoEvent[]; configured: boolean; selected: boolean;
@@ -62,6 +79,7 @@ interface Algo2Status {
   nextActionsAt: string | null;
   reports: Array<{ time: string; text: string }>;
   slStop: string | null;
+  first3?: First3 | null;
   accounts: Record<Account, AccountState>;
 }
 
@@ -150,6 +168,9 @@ export function Algo2Page() {
         </div>
       )}
 
+      {st.first3 && <div className="rounded border border-sky-800 bg-sky-950/40 p-2 text-sm text-sky-200">
+        🧭 {first3Text(st.first3)}
+      </div>}
       <div className="grid gap-3 lg:grid-cols-2">
         {(["master", "child"] as Account[]).map((acc) => (
           <AccountCard key={acc} account={acc} a={st.accounts[acc]} />
@@ -229,36 +250,48 @@ function ControlBar({ st, busy, anyOpen, call }: {
   );
 }
 
+function PositionView({ p }: { p: Algo2Position }) {
+  const timed = p.holdLimitSeconds > 0;
+  return (
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <Stat label={p.slot ? `Contract · #${p.slot}` : "Contract"} value={`${p.index} ${p.strike} ${p.optionType === "CALL" ? "CE" : "PE"}`} />
+      <Stat label="Qty / lots" value={`${p.quantity} / ${p.lots}${p.t1Done ? ` (+${p.t1Qty} T1)` : ""}`} />
+      <Stat label="Entry → LTP" value={`${n(p.entryPremium)} → ${n(p.premium)}`} />
+      <Stat label="P&L" value={rs(p.premiumPnl)} cls={tone(p.premiumPnl)} />
+      <Stat label="Spot" value={n(p.spot)} />
+      <Stat label="SL (spot)" value={n(p.stopSpot)} cls="text-rose-300" />
+      <Stat label={p.t1Done ? "T2 (spot)" : "T1 (spot)"} value={n(p.t1Done ? p.targetSpot : p.t1Spot)} cls="text-emerald-300" />
+      <Stat label={p.t1Done ? "T1 booked" : timed ? "Hold timer" : "Held"}
+        value={p.t1Done ? `${p.t1Qty} @ ${n(p.t1Premium)}` : timed ? `${mmss(p.heldSeconds)} / ${mmss(p.holdLimitSeconds)}` : mmss(p.heldSeconds)}
+        cls={!p.t1Done && timed && p.heldSeconds > p.holdLimitSeconds * 0.75 ? "text-amber-300" : ""} />
+      <div className="col-span-full text-[11px] text-slate-500">
+        {p.dryRun ? "PAPER" : "LIVE"} · {p.executionState}{p.t1Pending && " · T1 order pending"}
+        {p.executionError && <span className="text-rose-300"> · {p.executionError}</span>}
+      </div>
+    </div>
+  );
+}
+
 function AccountCard({ account, a }: { account: Account; a: AccountState }) {
   if (!a) return null;
-  const p = a.position;
+  const open = a.positions ?? (a.position ? [a.position] : []);
+  const b = a.budget;
   return (
     <div className="card p-3">
       <div className="mb-2 flex items-center justify-between text-sm">
-        <span className="font-semibold">{account === "master" ? "Master" : "Child"} · {a.phaseLabel || a.phase}</span>
+        <span className="font-semibold">{account === "master" ? "Master" : "Child"} · {a.phaseLabel || a.phase}{open.length > 1 && ` · ${open.length} open`}</span>
         <span className="text-xs text-slate-400">
           {a.selected ? "selected" : "not selected"}{a.paperBalance != null && ` · paper bal ${rs(a.paperBalance)}`}
         </span>
       </div>
       {a.lastError && <p className="mb-2 text-xs text-rose-300">{a.lastError}</p>}
       {a.brokerSyncError && <p className="mb-2 text-xs text-amber-300">Broker sync: {a.brokerSyncError}</p>}
-      {p ? (
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <Stat label="Contract" value={`${p.index} ${p.strike} ${p.optionType === "CALL" ? "CE" : "PE"}`} />
-          <Stat label="Qty / lots" value={`${p.quantity} / ${p.lots}${p.t1Done ? ` (+${p.t1Qty} T1)` : ""}`} />
-          <Stat label="Entry → LTP" value={`${n(p.entryPremium)} → ${n(p.premium)}`} />
-          <Stat label="P&L" value={rs(p.premiumPnl)} cls={tone(p.premiumPnl)} />
-          <Stat label="Spot" value={n(p.spot)} />
-          <Stat label="SL (spot)" value={n(p.stopSpot)} cls="text-rose-300" />
-          <Stat label={p.t1Done ? "T2 (spot)" : "T1 (spot)"} value={n(p.t1Done ? p.targetSpot : p.t1Spot)} cls="text-emerald-300" />
-          <Stat label={p.t1Done ? "T1 booked" : "20-min timer"}
-            value={p.t1Done ? `${p.t1Qty} @ ${n(p.t1Premium)}` : `${mmss(p.heldSeconds)} / ${mmss(p.holdLimitSeconds)}`}
-            cls={!p.t1Done && p.heldSeconds > p.holdLimitSeconds * 0.75 ? "text-amber-300" : ""} />
-          <div className="col-span-full text-[11px] text-slate-500">
-            {p.dryRun ? "PAPER" : "LIVE"} · {p.executionState}{p.t1Pending && " · T1 order pending"}
-            {p.executionError && <span className="text-rose-300"> · {p.executionError}</span>}
-          </div>
-        </div>
+      {b && b.capital > 0 && <p className="mb-2 text-xs text-slate-400">
+        Budget {rs(b.capital)}: free <span className={tone(b.free)}>{rs(b.free)}</span> · today net {rs(b.realisedNet)} · open premium {rs(b.locked)}
+        {" · "}{b.active ? "budget check ON" : `first 3 trades always taken (${b.trades}/3)`}
+      </p>}
+      {open.length ? (
+        <div className="space-y-3">{open.map((p, i) => <PositionView key={`${p.slot ?? 0}-${i}`} p={p} />)}</div>
       ) : (
         <ul className="list-disc pl-5 text-xs text-slate-400">
           {(a.nextActions || []).slice(0, 4).map((x, i) => <li key={i}>{x}</li>)}

@@ -89,7 +89,7 @@ CONDITIONS: List[Tuple[str, str]] = [
     ("vix", "India VIX stable (< 3% intraday move against)"),
 ]
 GATE_CONDITIONS = frozenset({"news", "time_window", "heavyweight_divergence", "vix"})   # always required (classic)
-CONFIG_VERSION = 8   # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
+CONFIG_VERSION = 9   # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v3: score >= 7, 09:45-15:00, 2R full exit, optional rules off
 #                      v4: software-only stop; Dhan mishandled Algo 2 protective SL-M orders
 #                      v5: NIFTY-only 24-feature score >= 17, VIX gate, expiry 10:45-11:45 block,
@@ -97,8 +97,19 @@ CONFIG_VERSION = 8   # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v6: skip the day before expiry, 1R target on expiry day
 #                      v7: lean 7-condition score >= 5 (VIX inverted), paper mode once on upgrade
 #                      v8: v7 + ATM IV point, score >= 6/8, paper mode once on upgrade
+#                      v9: overlap + first-3 rule + Rs 40k virtual budget, TBS only, ATM 1 lot (2026-11-29)
 SCORE_MODELS = ("classic", "v5", "v7", "v8")
 FEATURE_MODELS = ("v5", "v7", "v8")   # models built on score_v5 features, gates and the 15-min candle stop
+MAX_SLOTS = 10        # open positions per account when allow_overlap is on (one engine per position)
+FIRST3_TRADES = 3     # trades that are always taken and decide the rest of the day (first3_rule)
+OPPOSITE = {"CALL": "PUT", "PUT": "CALL"}
+
+
+def est_charges(entry: float, exit_: float, qty: int) -> float:
+    """Round-trip option charges (brokerage 2x20, exchange, GST, STT on sell, stamp, SEBI), as backtested."""
+    buy, sell = entry * qty, exit_ * qty
+    brokerage, txn = 40.0, (buy + sell) * 0.0003503
+    return brokerage + txn + 0.18 * (brokerage + txn) + sell * 0.001 + buy * 0.00003 + (buy + sell) * 0.000001
 
 
 def model_conditions(model: str) -> List[Tuple[str, str]]:
@@ -157,6 +168,10 @@ class Algo2Config(AlgoConfig):
     target_r: float = 2.0             # target = target_r x stop distance
     expiry_target_r: float = 1.0      # target on expiry day
     first_touch_only: bool = True     # evaluate each 5-min candle breakout once per side (as backtested)
+    allow_overlap: bool = False       # True: a new signal may enter while earlier trades are still open
+    first3_rule: bool = False         # first 3 trades decide the day: same side + avg>=0 only that side, avg<0 flip
+    virtual_capital: float = 0.0      # >0: after the first 3 trades, entry needs this + today's net - open premium
+    fixed_lots: int = 0               # >0: always exactly this many lots (real balance must cover 100% of premium)
     atm_fallback: bool = True         # ITM unaffordable / funds-rejected -> buy the ATM strike at once
     strike_mode: str = "itm"          # "itm" = strike nearest target_delta; "atm" = strike nearest spot
     config_version: int = 3
@@ -227,15 +242,58 @@ class Algo2Engine(AlgoEngine):
     # The touch already passed the score at the trigger; a tick back inside must not cancel it (backtest).
     RECHECK_BREAKOUT_ON_ENTRY = False
 
-    def __init__(self, group: "Algo2Group", account_id: AccountId) -> None:
+    def __init__(self, group: "Algo2Group", account_id: AccountId, slot: int = 0) -> None:
         self._group_ref = group
-        self._store_ref = Algo2Store(group.dir if account_id == "master" else os.path.join(group.dir, account_id))
+        self.slot = slot
+        if slot:
+            self.ALGO_LABEL = f"Algo 2 #{slot + 1}"
+        self._store_ref = Algo2Store(group.dir if account_id == "master" else os.path.join(group.dir, account_id),
+                                     state_file="state.json" if slot == 0 else f"state-slot{slot}.json")
         super().__init__(account_id)
         self.cfg = Algo2Config()
 
     # ------------------------------------------------------------ hooks
     def _is_dry(self) -> bool:
         return self._group_ref.dry_run
+
+    def _siblings(self) -> List["Algo2Engine"]:
+        slots = getattr(self._group_ref, "slots", None) or {}
+        return [e for e in slots.get(self.account_id, [self]) if e is not self]
+
+    def _managed_elsewhere(self, security_id: str) -> bool:
+        return any(e._position is not None and str(e._position.security_id) == str(security_id)
+                   for e in self._siblings())
+
+    def _today_pnl(self) -> Tuple[float, int]:
+        total, count = super()._today_pnl()
+        for e in self._siblings():
+            t, c = base.AlgoEngine._today_pnl(e)
+            total, count = total + t, count + c
+        return total, count
+
+    def _log(self, msg: str, level: str = "info", notification: str = "algo_update", **extra: Any) -> None:
+        extra.setdefault("ts", time.time())
+        if self.slot and "slot" not in extra:
+            extra["slot"] = self.slot + 1
+        super()._log(msg, level, notification, **extra)
+
+    async def _size_position(self, leg: DayLeg, balance: Optional[float] = None) -> Dict[str, Any]:
+        if self.cfg.fixed_lots <= 0:
+            return await super()._size_position(leg, balance)
+        lot = lot_size_for(leg.index_key)
+        premium = leg.option_ltp or 0.0
+        balance = await self._balance() if balance is None else balance
+        lots = int(self.cfg.fixed_lots)
+        need = premium * lot * lots
+        ok = premium > 0 and balance >= need
+        return {
+            "lots": lots if ok else 0, "quantity": lots * lot if ok else 0, "lotSize": lot,
+            "premiumPerLot": round(premium * lot, 2), "riskPerLot": round(premium * lot, 2),
+            "balance": round(balance, 2), "riskLots": lots, "cashLots": lots,
+            "reason": (f"fixed {lots} lot(s): premium Rs{need:,.0f}, broker balance Rs{balance:,.0f}" if ok else
+                       f"insufficient balance: Rs{balance:,.0f} available, {lots} lot(s) of premium "
+                       f"cost Rs{need:,.0f}"),
+        }
 
     @property
     def _store(self):
@@ -351,6 +409,15 @@ class Algo2Engine(AlgoEngine):
             self.cfg.conditions = {**(self.cfg.conditions or {}), **{k: True for k in v5.model_features("v8")}}
             self.cfg.config_version = CONFIG_VERSION
             self._persist()
+        if version < 9 and self.slot == 0:
+            # One-time move to the overlap + first-3 + Rs 40k plan chosen on 2026-11-29 (owner request, LIVE).
+            self.cfg.allow_overlap = self.cfg.first3_rule = True
+            self.cfg.virtual_capital, self.cfg.fixed_lots, self.cfg.strike_mode = 40000.0, 1, "atm"
+            self.cfg.tbs_gate, self.cfg.depth200_gate, self.cfg.max_hold_minutes = True, False, 0
+            self.cfg.trade_limit = self.cfg.stop_after_sl = self.cfg.stop_after_loss = False
+            self.cfg.max_affordable = False
+            self.cfg.config_version = CONFIG_VERSION
+            self._persist()
 
     def set_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         patch = dict(patch or {})
@@ -367,8 +434,12 @@ class Algo2Engine(AlgoEngine):
         return super().set_config(patch)
 
     # --------------------------------------------------------- contract
-    async def _prepare_contract(self, leg: DayLeg, direction: Optional[str] = None) -> None:
-        """ITM contract whose |delta| is closest to target_delta (CALL below spot, PUT above)."""
+    async def _prepare_contract(self, leg: DayLeg, direction: Optional[str] = None,
+                                exclude: Optional[set] = None) -> None:
+        """ITM contract whose |delta| is closest to target_delta (CALL below spot, PUT above).
+
+        ``exclude``: security ids already held by an open Algo 2 position; the next-nearest strike is used
+        instead, so every open position owns a distinct contract (broker reconcile is per contract)."""
         inst = get_index(leg.index_key)
         snap = base.chain_engine.snapshot(leg.index_key)
         if not snap or not snap.get("rows"):
@@ -388,12 +459,14 @@ class Algo2Engine(AlgoEngine):
         sides = (direction,) if direction in ("CALL", "PUT") else ("CALL", "PUT")
         atm = self.cfg.strike_mode == "atm"
         for side in sides:
+            node_key = "ce" if side == "CALL" else "pe"
+            rows = [r for r in snap["rows"]
+                    if not exclude or _as_int((r.get(node_key) or {}).get("securityId")) not in exclude]
             if atm:
-                priced = [r for r in snap["rows"] if _as_int((r.get("ce" if side == "CALL" else "pe")
-                                                              or {}).get("securityId"))]
+                priced = [r for r in rows if _as_int((r.get(node_key) or {}).get("securityId"))]
                 row = min(priced, key=lambda r: abs(float(r["strike"]) - spot)) if priced else None
             else:
-                row = calc.pick_delta_strike(snap["rows"], spot, side, self.cfg.target_delta)
+                row = calc.pick_delta_strike(rows, spot, side, self.cfg.target_delta)
             if row is None:
                 leg.note = (f"no ATM {side} strike" if atm
                             else f"no ITM {side} strike with delta near {self.cfg.target_delta}")
@@ -421,6 +494,9 @@ class Algo2Engine(AlgoEngine):
         sign = 1 if direction == "CALL" else -1
         ctx = self._group_ref.signal_ctx.get(leg.index_key) or {}
         candle_stop = ctx.get("candleLow") if direction == "CALL" else ctx.get("candleHigh")
+        if ctx.get("flipDist") and ctx.get("buySide") == direction:
+            # first-3 flip: the signal's stop distance, mirrored onto the bought side (as backtested)
+            candle_stop = spot - sign * float(ctx["flipDist"])
         if not candle_stop or sign * (spot - candle_stop) <= 0:
             candle_stop = spot - sign * rng
         dist = abs(spot - candle_stop)
@@ -486,7 +562,8 @@ class Algo2Engine(AlgoEngine):
 
     async def enter_atm(self, leg: DayLeg, direction: str, reason: str) -> bool:
         """ITM could not be bought for lack of funds: buy max lots of the ATM strike right away."""
-        if not self.cfg.atm_fallback or self._position is not None or getattr(leg, "_atm_tried", False):
+        if (not self.cfg.atm_fallback or self.cfg.strike_mode == "atm" or self._position is not None
+                or getattr(leg, "_atm_tried", False)):
             return False
         object.__setattr__(leg, "_atm_tried", True)
         itm = int(leg.strike or 0)
@@ -827,6 +904,7 @@ class Algo2Engine(AlgoEngine):
             "t1Premium": p.t1_premium, "t1Time": p.t1_time,
             "heldSeconds": round(held), "holdLimitSeconds": self.cfg.max_hold_minutes * 60,
             "premiumPnl": round(self._trade_pnl(p, p.premium or p.entry_premium), 0),
+            "slot": self.slot + 1,
         })
         return out
 
@@ -857,9 +935,16 @@ def validate_algo2_config(cfg: Dict[str, Any]) -> None:
         raise HTTPException(400, "strike_mode must be 'itm' or 'atm'")
     if cfg.get("sl_candle_minutes") not in (5, 10, 15):
         raise HTTPException(400, "sl_candle_minutes must be 5, 10 or 15")
-    for name in ("first_touch_only", "atm_fallback", "skip_expiry_eve", "tbs_gate", "depth200_gate"):
+    for name in ("first_touch_only", "atm_fallback", "skip_expiry_eve", "tbs_gate", "depth200_gate",
+                 "allow_overlap", "first3_rule"):
         if not isinstance(cfg.get(name), bool):
             raise HTTPException(400, f"{name} must be true/false")
+    vc = cfg.get("virtual_capital")
+    if isinstance(vc, bool) or not isinstance(vc, (int, float)) or not math.isfinite(vc) or not 0 <= vc <= 1e8:
+        raise HTTPException(400, "virtual_capital must be a number >= 0 (0 = off)")
+    fl = cfg.get("fixed_lots")
+    if isinstance(fl, bool) or not isinstance(fl, int) or not 0 <= fl <= 50:
+        raise HTTPException(400, "fixed_lots must be an integer between 0 (off) and 50")
     for name in ("target_r", "expiry_target_r"):
         positive(name, 10)
     try:
@@ -1019,8 +1104,12 @@ class Algo2Group:
         self.entry_accounts: Tuple[AccountId, ...] = defaults or ("master",)
         self.signal_day: Optional[str] = None
         self.signal_count = 0
+        self.first3: Optional[Dict[str, Any]] = None   # today's first-3 decision (first3_rule)
         self._load_settings()
         self.items: Dict[AccountId, Algo2Engine] = {a: Algo2Engine(self, a) for a in ACCOUNT_IDS}
+        # items[a] is slot 1; extra slots each hold one more overlapping position (allow_overlap).
+        self.slots: Dict[AccountId, List[Algo2Engine]] = {
+            a: [self.items[a]] + [Algo2Engine(self, a, i) for i in range(1, MAX_SLOTS)] for a in ACCOUNT_IDS}
         self.news = NewsEventFetcher(directory)
         self.data = Algo2MarketData(directory)
         self.micro = MicrostructureRecorder(os.path.join(directory, "microstructure"), self.data)
@@ -1068,12 +1157,14 @@ class Algo2Group:
         self.entry_accounts = accounts or ("master",)
         self.signal_day = data.get("signalDay")
         self.signal_count = int(data.get("signalCount") or 0)
+        first3 = data.get("first3")
+        self.first3 = first3 if isinstance(first3, dict) and first3.get("day") else None
 
     def save_settings(self) -> None:
         tmp = self.settings_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"dryRun": self.dry_run, "enabled": self.enabled, "accounts": list(self.entry_accounts),
-                       "signalDay": self.signal_day, "signalCount": self.signal_count,
+                       "signalDay": self.signal_day, "signalCount": self.signal_count, "first3": self.first3,
                        "savedDay": base.now_ist().date().isoformat(), "configVersion": CONFIG_VERSION}, fh, indent=2)
         os.replace(tmp, self.settings_path)
 
@@ -1089,14 +1180,35 @@ class Algo2Group:
     def enabled(self) -> bool:
         return any(self.items[a].enabled for a in self.entry_accounts)
 
+    def all_engines(self) -> List[Tuple[AccountId, "Algo2Engine"]]:
+        return [(a, e) for a, engines in self.slots.items() for e in engines]
+
     def has_position(self) -> bool:
-        return any(e._position is not None for e in self.items.values())
+        return any(e._position is not None for _, e in self.all_engines())
+
+    def _position_blocks_entry(self) -> bool:
+        """Without overlap an open position blocks new entries; with overlap only a full set of slots does."""
+        if not self.cfg.allow_overlap:
+            return self.has_position()
+        return all(all(e._position is not None for e in self.slots[a]) for a in self.entry_accounts)
+
+    def held_securities(self) -> set:
+        return {_as_int(e._position.security_id) for _, e in self.all_engines() if e._position is not None}
+
+    def sync_slots(self, account: Optional[AccountId] = None) -> None:
+        """Extra slots follow slot 1: same config and ON/OFF (they never arm or preflight on their own)."""
+        for acc in ([account] if account else list(self.slots)):
+            primary = self.items[acc]
+            for engine in self.slots[acc][1:]:
+                engine.enabled = primary.enabled
+                if engine._position is None and not engine._execution_lock.locked():
+                    engine.cfg = Algo2Config(**json.loads(json.dumps(asdict(primary.cfg))))
 
     def exited_this_minute(self, now: datetime) -> bool:
         """True while the clock is still in the minute of today's last exit (no re-entry in that minute)."""
         today, minute = now.date().isoformat(), now.strftime("%H:%M")
         return any(str(t.get("date") or today) == today and str(t.get("exitTime") or "")[:5] == minute
-                   for engine in self.items.values() for t in engine._today_trades)
+                   for _, engine in self.all_engines() for t in engine._today_trades)
 
     def signals_used(self, today: str) -> int:
         return self.signal_count if self.signal_day == today else 0
@@ -1106,16 +1218,18 @@ class Algo2Group:
         if self._running:
             return
         self._running = True
-        for account, engine in self.items.items():
+        for account, engine in self.all_engines():
             with account_scope(account):
                 await engine.start()
                 engine.enabled = False
                 engine._persist()
         if self.master.cfg.product_type != "INTRADAY":
             self.master.cfg.product_type = "INTRADAY"
+        self.sync_slots()
         feed.add_listener(self.on_tick)
         if self.saved_enabled:
             await self._rearm_after_restart()
+        self.sync_slots()
         self._task = asyncio.create_task(self._signal_loop(), name="algo2-signal")
         try:
             await self.micro.start()
@@ -1161,12 +1275,15 @@ class Algo2Group:
                 pass
             self._task = None
         await self.cache.cancel()
-        for account, engine in self.items.items():
+        for account, engine in self.all_engines():
             with account_scope(account):
                 await engine.stop()
 
     def on_tick(self, sid: int, price: float, segment: str) -> None:
-        for account, engine in self.items.items():
+        for account, engine in self.all_engines():
+            # A flat extra slot has nothing to evaluate (entries come only from the signal loop).
+            if engine.slot and engine._position is None:
+                continue
             with account_scope(account):
                 engine._on_tick(sid, price, segment)
 
@@ -1186,12 +1303,14 @@ class Algo2Group:
                                 engine.disarm(f"{account} arm refused")
                     self.save_settings()
                     error = result.get("armError") or {}
+                    self.sync_slots()
                     raise HTTPException(409, f"{account}: arm refused - {error.get('reason') or 'see journal'}")
         else:
             for account, engine in self.items.items():
                 if engine.enabled:
                     with account_scope(account):
                         engine.disarm("operator")
+        self.sync_slots()
         self.save_settings()
         return self.status()
 
@@ -1225,11 +1344,12 @@ class Algo2Group:
         for account, engine in self.items.items():
             with account_scope(account):
                 engine.set_config(patch)
+        self.sync_slots()
         self.news.window_minutes = self.cfg.event_window_minutes
         return self.status()
 
     async def panic_exit(self) -> Dict[str, Any]:
-        for account, engine in self.items.items():
+        for account, engine in self.all_engines():
             if engine._position is not None:
                 with account_scope(account):
                     await engine.panic_exit("Algo 2 PANIC button")
@@ -1268,7 +1388,7 @@ class Algo2Group:
         """Text of today's first stop-loss exit (``stop_after_sl``) or losing trade (``stop_after_loss``), else None."""
         if not (self.cfg.stop_after_sl or self.cfg.stop_after_loss):
             return None
-        for engine in self.items.values():
+        for _, engine in self.all_engines():
             for t in engine._today_trades:
                 if str(t.get("date") or today) != today:
                     continue
@@ -1374,12 +1494,14 @@ class Algo2Group:
         ltp = p.premium or p.entry_premium
         live = engine._trade_pnl(p, ltp)
         booked, _ = engine._today_pnl()
+        live_all = live + sum(e._trade_pnl(e._position, e._position.premium or e._position.entry_premium)
+                              for e in engine._siblings() if e._position is not None)
         return (f"📍 Holding {p.index_key} {int(p.strike)} {'CE' if p.option_type == 'CALL' else 'PE'} "
                 f"| qty {p.quantity}\n"
                 f"Buy {p.entry_premium:.2f} | LTP {ltp:.2f} | Open P/L {base._rs(live)}\n"
                 f"SL {p.stop_spot:,.1f} | {'T2' if getattr(p, 't1_done', False) else 'T1'} "
                 f"{p.target_spot:,.1f} (spot)\n"
-                f"💰 Today total P/L: {base._rs(booked + live)} (booked {base._rs(booked)})")
+                f"💰 Today total P/L: {base._rs(booked + live_all)} (booked {base._rs(booked)})")
 
     def next_actions(self) -> List[str]:
         out = [self.next_action_text()]
@@ -1389,10 +1511,11 @@ class Algo2Group:
 
     def _situation_text(self) -> str:
         lines = [f"5-min status ({'PAPER' if self.dry_run else 'LIVE'}): {self.next_action_text()}"]
-        for account, engine in self.items.items():
+        for account, engine in self.all_engines():
             p = engine._position
             if p is not None:
-                lines.append(f"{account}: holding {p.index_key} {int(p.strike)} {'CE' if p.option_type == 'CALL' else 'PE'}"
+                lines.append(f"{account}{f' #{engine.slot + 1}' if engine.slot else ''}: holding {p.index_key} "
+                             f"{int(p.strike)} {'CE' if p.option_type == 'CALL' else 'PE'}"
                              f" x{p.quantity} entry {p.entry_premium} ltp {p.premium} SL {p.stop_spot:,.1f} "
                              f"{'T2' if getattr(p, 't1_done', False) else 'T1'} {p.target_spot:,.1f}")
         lines += [line for line in (self._index_line(k) for k in self.cfg.indices) if line]
@@ -1443,7 +1566,7 @@ class Algo2Group:
             "time": now.isoformat(timespec="seconds"), "mode": "PAPER" if self.dry_run else "LIVE", "text": text,
             "indices": {k: self.history.metrics_row(m) for k, m in self.metrics.items()}})
         self.master._log(text, level="info", shared=True, telegram=self._status_telegram())
-        for account, engine in self.items.items():
+        for account, engine in self.all_engines():
             holding = self._holding_telegram(engine)
             if holding:
                 engine._notify(f"account={account} 5-min holding status", holding)
@@ -1507,7 +1630,7 @@ class Algo2Group:
             candle, up, down = m.get("candle") or {}, m.get("triggerUp"), m.get("triggerDown")
             if up is None or down is None or not candle or candle["t"] + 300 < bar_start.timestamp():
                 continue
-            if not self.enabled or self.has_position() or self._dispatching:
+            if not self.enabled or self._position_blocks_entry() or self._dispatching:
                 continue
             spot = self.data.spot(key)
             side = "CALL" if spot and spot > up else "PUT" if spot and spot < down else None
@@ -1547,7 +1670,8 @@ class Algo2Group:
         self._presubscribe(indices)
         if self._touched_day != today.isoformat():
             self._touched, self._touched_day = {}, today.isoformat()
-        busy = (self.has_position() or not self.enabled or self._dispatching or self.exited_this_minute(now)
+        busy = (self._position_blocks_entry() or not self.enabled or self._dispatching
+                or self.exited_this_minute(now)
                 or self.trades_done(today.isoformat()) or bool(self.sl_hit_today(today.isoformat())))
         first_touch = v5_on and self.cfg.first_touch_only
         if busy and not first_touch:
@@ -1593,8 +1717,9 @@ class Algo2Group:
             if inst is None or not rows or not spot:
                 continue
             for side, leg in (("CALL", "ce"), ("PUT", "pe")):
-                picks = [calc.pick_delta_strike(rows, spot, side, self.cfg.target_delta),
-                         min(rows, key=lambda r: abs(float(r["strike"]) - spot))]
+                near = sorted(rows, key=lambda r: abs(float(r["strike"]) - spot))
+                # ATM +/- 2: an overlapping entry takes the next strike when ATM is already held.
+                picks = [calc.pick_delta_strike(rows, spot, side, self.cfg.target_delta), *near[:5]]
                 for row in picks:
                     sec = _as_int(((row or {}).get(leg) or {}).get("securityId"))
                     if sec:
@@ -1867,21 +1992,121 @@ class Algo2Group:
         finally:
             self._dispatching = False
 
+    # ------------------------------------------- first-3 rule / virtual budget
+    def account_trades_today(self, account: AccountId, today: str) -> List[Dict[str, Any]]:
+        """Today's trades of ``account`` over all slots (closed + open), oldest entry first.
+
+        ``net`` = premium P/L minus estimated charges (open trades marked at the live premium);
+        ``locked`` = premium paid for a still-open trade."""
+        out: List[Dict[str, Any]] = []
+        for e in self.slots[account]:
+            for t in e._today_trades:
+                if str(t.get("date") or today) != today:
+                    continue
+                gross = float(t.get("premiumPnl") or 0)
+                fees = est_charges(float(t.get("entryPremium") or 0), float(t.get("exitPremium") or 0),
+                                   int(t.get("quantity") or 0))
+                out.append({"entryTime": str(t.get("entryTime") or ""), "side": t.get("direction"),
+                            "strike": t.get("strike"), "state": "closed", "gross": round(gross, 2),
+                            "net": round(gross - fees, 2), "locked": 0.0})
+            p = e._position
+            if p is not None and e._day == today:
+                qty, ltp = int(p.quantity or 0), float(p.premium or p.entry_premium or 0)
+                gross = e._trade_pnl(p, ltp) if p.entry_premium else 0.0
+                out.append({"entryTime": str(p.entry_time or ""), "side": p.option_type, "strike": p.strike,
+                            "state": p.execution_state, "gross": round(gross, 2),
+                            "net": round(gross - est_charges(float(p.entry_premium or 0), ltp, qty), 2),
+                            "locked": round(float(p.entry_premium or 0) * qty, 2)})
+        out.sort(key=lambda t: t["entryTime"])
+        return out
+
+    def budget(self, account: AccountId, today: str) -> Dict[str, Any]:
+        trades = self.account_trades_today(account, today)
+        cap = float(self.cfg.virtual_capital or 0)
+        realised = sum(t["net"] for t in trades if t["state"] == "closed")
+        locked = sum(t["locked"] for t in trades if t["state"] != "closed")
+        return {"capital": cap, "trades": len(trades), "open": sum(t["state"] != "closed" for t in trades),
+                "realisedNet": round(realised, 2), "locked": round(locked, 2),
+                "free": round(cap + realised - locked, 2),
+                "active": cap > 0 and len(trades) >= FIRST3_TRADES}
+
+    def first3_decision(self, today: str, now: datetime) -> Optional[Dict[str, Any]]:
+        """Today's first-3 decision, made once at the first signal after 3 trades (None = still deciding)."""
+        if not self.cfg.first3_rule:
+            return None
+        if self.first3 and self.first3.get("day") == today:
+            return self.first3
+        lead, trades = None, []
+        for account in self.entry_accounts:
+            rows = self.account_trades_today(account, today)
+            if len(rows) > len(trades):
+                lead, trades = account, rows
+        first = trades[:FIRST3_TRADES]
+        if len(first) < FIRST3_TRADES or any(t["state"] == "entry_pending" for t in first):
+            return None
+        avg = sum(t["net"] for t in first) / FIRST3_TRADES
+        sides = {t["side"] for t in first}
+        if len(sides) > 1:
+            mode, buy = "normal", None
+        elif avg >= 0:
+            mode, buy = "only", sides.pop()
+        else:
+            mode, buy = "flip", OPPOSITE[sides.pop()]
+        self.first3 = {"day": today, "time": now.strftime("%H:%M:%S"), "account": lead, "avg": round(avg, 2),
+                       "mode": mode, "side": buy,
+                       "trades": [{k: v for k, v in t.items() if k != "locked"} for t in first]}
+        tag = {"CALL": "CE", "PUT": "PE"}
+        rule = {"normal": "mixed CE/PE -> normal: every signal trades its own side",
+                "only": f"all {tag.get(buy)} and avg >= 0 -> rest of day ONLY {tag.get(buy)} signals",
+                "flip": f"all {tag.get(OPPOSITE.get(buy))} and avg < 0 -> rest of day EVERY signal buys "
+                        f"{tag.get(buy)}"}[mode]
+        legs = ", ".join(f"{tag.get(t['side'])} {t['entryTime'][:5]} {t['net']:+,.0f} ({t['state']})" for t in first)
+        self.master._log(f"FIRST-3 RULE ({lead}): avg net Rs{avg:,.2f} [{legs}] -> {rule}", level="warn",
+                         shared=True, telegram=(f"🧭 First-3 decision ({lead})\n{legs}\n"
+                                                f"Avg net: {base._rs(avg)}\n👉 {rule}"))
+        self.save_settings()
+        return self.first3
+
+    def _pick_slot(self, account: AccountId) -> Optional["Algo2Engine"]:
+        engines = self.slots[account] if self.cfg.allow_overlap else self.slots[account][:1]
+        return next((e for e in engines if e._position is None), None)
+
+    def _skip(self, key: str, side: str, m: Dict[str, Any], why: str, account: Optional[AccountId] = None) -> None:
+        """A passing signal not traded by a day rule (first-3 / budget / slots): journal + 5-min report."""
+        engine = self.items[account] if account else self.master
+        with account_scope(account or "master"):
+            engine._log(f"{key} {side} signal not traded: {why}", level="info", notification="journal",
+                        index=key, shared=account is None)
+        self._blocked_recent.append(f"{key} {side} @ {m.get('spot') or 0:,.1f} ({account + ': ' if account else ''}{why})")
+        self._blocked_recent = self._blocked_recent[-6:]
+
     async def _dispatch(self, key: str, side: str, m: Dict[str, Any]) -> None:
         master = self.master
         candle = m["candle"]
         spot = m["spot"]
+        now = now_ist()
+        today = now.date().isoformat()
+        decision = self.first3_decision(today, now)
+        if decision and decision["mode"] == "only" and side != decision["side"]:
+            self.history.breakout(now, key, side, m, taken=False, blockers=["first3_only"])
+            self._skip(key, side, m, f"first-3 rule - only {'CE' if decision['side'] == 'CALL' else 'PE'} "
+                                     f"signals today (avg Rs{decision['avg']:,.0f})")
+            return
+        buy = decision["side"] if decision and decision["mode"] == "flip" else side
         leg = DayLeg(key, status="watching", or_high=round(m["triggerUp"], 2), or_low=round(m["triggerDown"], 2),
                      spot=round(spot, 2))
         rows = self.data.chain_rows(key)
-        wall_strike = calc.oi_wall(rows, spot, side, self.cfg.oi_strikes * 2)
         stop_candle = (m.get("v5") or {}).get("stopCandle") if self.cfg.score_model in FEATURE_MODELS else None
         sl_from = stop_candle or candle
-        self.signal_ctx[key] = {"candleHigh": sl_from["high"], "candleLow": sl_from["low"], "wall": wall_strike}
+        sl_signal = sl_from['low'] if side == 'CALL' else sl_from['high']
+        dist = abs(spot - sl_signal)
+        wall_strike = calc.oi_wall(rows, spot, buy, self.cfg.oi_strikes * 2)
+        self.signal_ctx[key] = {"candleHigh": sl_from["high"], "candleLow": sl_from["low"], "wall": wall_strike,
+                                "buySide": buy, "flipDist": dist if buy != side else None}
         with account_scope("master"):
-            await master._prepare_contract(leg, side)
-        if leg.prepared_side != side or not leg.security_id:
-            master._log(f"{key} {side} signal skipped: {leg.note or 'contract not ready'}", level="warn", index=key,
+            await master._prepare_contract(leg, buy, exclude=self.held_securities() if self.cfg.allow_overlap else None)
+        if leg.prepared_side != buy or not leg.security_id:
+            master._log(f"{key} {buy} signal skipped: {leg.note or 'contract not ready'}", level="warn", index=key,
                         shared=True)
             return
         segment = master._segment_for(key)
@@ -1889,25 +2114,33 @@ class Algo2Group:
         if feed.price(leg.security_id, segment) is None or age is None or age > MAX_PRICE_AGE:
             self._attempted.pop(key, None)   # premium tick not here yet: retry next second
             return
-        today = now_ist().date().isoformat()
+        premium_now = float(feed.price(leg.security_id, segment) or leg.option_ltp or 0)
         trade_no = self.signals_used(today) + 1
         s = self.score_summary(m["checks"][side], self.cfg.min_score)
         passed = ", ".join(c["key"] for c in m["checks"][side] if c["enabled"] and c["pass"] and not c.get("gate"))
-        self.history.breakout(now_ist(), key, side, m, taken=True, blockers=[])
+        self.history.breakout(now, key, side, m, taken=True, blockers=[])
         limit = f"/{self.cfg.max_trades}" if self.cfg.trade_limit else ""
-        sl_level = sl_from['low'] if side == 'CALL' else sl_from['high']
-        sl_text = (f"SL {self.cfg.sl_candle_minutes}-min candle {'low' if side == 'CALL' else 'high'} "
-                   f"{sl_level:,.1f}")
-        sign = 1 if side == "CALL" else -1
-        dist = abs(spot - sl_level)
-        r = self.target_r_for(key, now_ist())
+        sign = 1 if buy == "CALL" else -1
+        sl_level = sl_signal if buy == side else spot - sign * dist
+        sl_text = (f"SL {self.cfg.sl_candle_minutes}-min candle {'low' if side == 'CALL' else 'high'} {sl_level:,.1f}"
+                   if buy == side else f"SL {sl_level:,.1f} (signal stop distance {dist:,.1f} pts mirrored)")
+        r = self.target_r_for(key, now)
         r_text = f"{r:g}R"
         wall_ok = bool(self.cfg.oi_wall_target and wall_strike and sign * (wall_strike - spot) >= r * dist)
         t1_level = wall_strike if wall_ok else spot + sign * r * dist
-        ce_pe = "CE" if side == "CALL" else "PE"
+        ce_pe = "CE" if buy == "CALL" else "PE"
         trade_text = f"trade {trade_no}{limit}"
+        if decision is None and self.cfg.first3_rule:
+            rule_text = "first-3 phase (always taken)"
+        elif decision:
+            rule_text = {"normal": "first-3 mixed: normal", "only": f"first-3: only {ce_pe}",
+                         "flip": f"first-3 FLIP: {'CE' if side == 'CALL' else 'PE'} signal -> buy {ce_pe}"}[
+                decision["mode"]]
+        else:
+            rule_text = ""
         master._log(f"SIGNAL {key} {side} ({trade_text}): spot {spot:,.1f} broke 5-min "
                     f"candle {'high' if side == 'CALL' else 'low'} {leg.or_high if side == 'CALL' else leg.or_low:,.1f}; "
+                    f"BUY {ce_pe}{f' [{rule_text}]' if rule_text else ''}; "
                     f"{sl_text}; T1 {f'wall {wall_strike:,.0f}' if wall_ok else f'{t1_level:,.1f} ({r_text})'}; "
                     f"gates OK, score {s['passed']}/{s['total']} "
                     f"(need {s['need']}) [{passed}] -> "
@@ -1918,17 +2151,30 @@ class Algo2Group:
                         f"5-min candle H {candle['high']:,.1f} / L {candle['low']:,.1f}\n"
                         f"CE buy above {m['triggerUp']:,.1f} | PE buy below {m['triggerDown']:,.1f}\n"
                         f"Score {s['passed']}/{s['total']} (need {s['need']}) | gates OK\n"
-                        f"SL {sl_level:,.1f} ({self.cfg.sl_candle_minutes}-min "
-                        f"{'low' if side == 'CALL' else 'high'}) | T1 {t1_level:,.1f} "
-                        f"({'OI wall' if wall_ok else r_text})\n"
-                        f"Contract: {int(leg.strike)} {ce_pe} (ITM) ~{leg.option_ltp}\n"
+                        + (f"Rule: {rule_text}\n" if rule_text else "")
+                        + f"SL {sl_level:,.1f} | T1 {t1_level:,.1f} ({'OI wall' if wall_ok else r_text})\n"
+                        f"Contract: {int(leg.strike)} {ce_pe} ({master._contract_tag(leg)}) ~{premium_now}\n"
                         f"Orders → {', '.join(a.upper() for a in self.entry_accounts)}"))
         signal = asdict(leg)
         consumed = False
 
         async def enter(account: AccountId) -> None:
             nonlocal consumed
-            engine = self.items[account]
+            self.sync_slots(account)
+            engine = self._pick_slot(account)
+            if engine is None:
+                if self.cfg.allow_overlap:
+                    self._skip(key, buy, m, f"all {MAX_SLOTS} position slots are in use", account)
+                return
+            if self.cfg.virtual_capital > 0:
+                b = self.budget(account, today)
+                lots = self.cfg.fixed_lots if self.cfg.fixed_lots > 0 else 1
+                need = premium_now * lot_size_for(key) * lots
+                if b["active"] and need > b["free"]:
+                    self._skip(key, buy, m, f"Rs{b['capital']:,.0f} budget - free Rs{b['free']:,.0f} "
+                                            f"(today net Rs{b['realisedNet']:,.0f}, open premium Rs{b['locked']:,.0f}) "
+                                            f"< need Rs{need:,.0f}", account)
+                    return
             with account_scope(account):
                 try:
                     async with engine._execution_lock:
@@ -1937,7 +2183,7 @@ class Algo2Group:
                         local = DayLeg(**signal)
                         engine._legs[key] = local
                         engine._signal_t0 = time.perf_counter()
-                        await engine._enter(local, side)
+                        await engine._enter(local, buy)
                         if (engine._position is None and local.status == "skipped"
                                 and "insufficient balance" in (local.note or "")
                                 and await engine.free_margin_from_algo1(key)):
@@ -1945,18 +2191,18 @@ class Algo2Group:
                             for _ in range(PRIORITY_ENTRY_TRIES):
                                 # Already-accepted signal: re-send without a breakout recheck.
                                 local.status, local.note, local.funds_retries = "watching", "", 1
-                                await engine._enter(local, side)
+                                await engine._enter(local, buy)
                                 if engine._position is not None or "insufficient balance" not in (local.note or ""):
                                     break
                                 await asyncio.sleep(PRIORITY_POLL_SECONDS)
                         if engine._position is None and engine.funds_problem(local):
                             reason = engine.funds_problem(local) or ""
-                            if await engine.enter_atm(local, side, reason):
+                            if await engine.enter_atm(local, buy, reason):
                                 consumed = True
                         if engine._position is not None or local.entry_attempts > 0:
                             consumed = True
                         elif local.note:
-                            engine._log(f"{key} {side} not entered: {local.note}", level="warn", index=key)
+                            engine._log(f"{key} {buy} not entered: {local.note}", level="warn", index=key)
                 except Exception as exc:  # noqa: BLE001
                     consumed = True
                     engine._last_error = str(exc)
@@ -1969,7 +2215,7 @@ class Algo2Group:
                         logger.exception("account=%s algo2 persist failed", account)
 
         await asyncio.gather(*(enter(a) for a in self.entry_accounts))
-        self.last_signal = {"index": key, "side": side, "spot": spot, "at": now_ist().strftime("%H:%M:%S"),
+        self.last_signal = {"index": key, "side": side, "buy": buy, "spot": spot, "at": now_ist().strftime("%H:%M:%S"),
                             "consumed": consumed, "wall": wall_strike}
         if consumed:
             self.signal_day, self.signal_count = today, trade_no
@@ -1978,6 +2224,7 @@ class Algo2Group:
     # ----------------------------------------------------------- status
     def status(self) -> Dict[str, Any]:
         now = now_ist()
+        today = now.date().isoformat()
         accounts = {}
         for account, engine in self.items.items():
             with account_scope(account):
@@ -1986,6 +2233,23 @@ class Algo2Group:
                 "enabled", "phase", "phaseLabel", "position", "nextActions", "todayTrades", "stats",
                 "lastError", "brokerSyncAt", "brokerSyncError", "brokerNetQty", "brokerPositionPnl",
                 "paperBalance", "events")}
+            extra = [e for e in self.slots[account][1:]]
+            positions = [d for d in (e._position_dict() for e in self.slots[account]) if d]
+            trades = sorted((t for e in self.slots[account] for t in e._today_trades),
+                            key=lambda t: str(t.get("exitTime") or ""))
+            events = sorted((ev for e in self.slots[account] for ev in e._events),
+                            key=lambda ev: float(ev.get("ts") or 0))[-60:]
+            stats = dict(st.get("stats") or {})
+            stats.update({"todayTrades": len(trades),
+                          "todayPnl": round(sum(float(t.get("premiumPnl") or 0) for t in trades), 0),
+                          "todayR": round(sum(float(t.get("rMultiple") or 0) for t in trades), 2),
+                          "todayWins": sum(1 for t in trades if float(t.get("premiumPnl") or 0) > 0)})
+            accounts[account].update({
+                "position": positions[0] if positions else None, "positions": positions,
+                "todayTrades": trades, "stats": stats, "events": events,
+                "lastError": st.get("lastError") or next((e._last_error for e in extra if e._last_error), None),
+                "budget": self.budget(account, today) if self.cfg.virtual_capital > 0 else None,
+            })
             accounts[account]["configured"] = account == "master" or all(account_credentials(account))
             accounts[account]["selected"] = account in self.entry_accounts
         return {
@@ -2013,8 +2277,17 @@ class Algo2Group:
             "nextActionsAt": self.snapshot["time"],
             "reports": list(reversed(self.reports[-30:])),
             "slStop": self.sl_hit_today(now.date().isoformat()),
+            "first3": self._first3_status(today),
             "accounts": accounts,
         }
+
+    def _first3_status(self, today: str) -> Optional[Dict[str, Any]]:
+        if not self.cfg.first3_rule:
+            return None
+        if self.first3 and self.first3.get("day") == today:
+            return {**self.first3, "decided": True}
+        taken = max((len(self.account_trades_today(a, today)) for a in self.entry_accounts), default=0)
+        return {"day": today, "decided": False, "taken": min(taken, FIRST3_TRADES), "need": FIRST3_TRADES}
 
 
 group = Algo2Group()

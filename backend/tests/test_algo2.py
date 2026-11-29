@@ -520,7 +520,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.skip_expiry_eve, cfg.target_r, cfg.expiry_target_r, cfg.min_score,
-                          cfg.config_version), (True, 2.0, 1.0, 6, 8))   # then on to the v8 score
+                          cfg.config_version), (True, 2.0, 1.0, 6, 9))   # then on to the v8 score
         persist.assert_called()
 
     async def test_stop_loss_exit_ends_entries_for_the_day(self):
@@ -680,7 +680,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.oi_velocity_spike, cfg.vwap_band_sd, cfg.min_score, cfg.trade_windows,
-                          cfg.max_hold_minutes, cfg.config_version), (10.0, 1.0, 6, "09:45-15:00", 0, 8))
+                          cfg.max_hold_minutes, cfg.config_version), (10.0, 1.0, 6, "09:45-15:00", 0, 9))
         self.assertFalse(any((cfg.data_sl, cfg.stop_after_sl, cfg.partial_booking, cfg.trade_limit,
                               cfg.protective_sl)))
         persist.assert_called()
@@ -693,7 +693,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.oi_velocity_spike, cfg.min_score, cfg.data_sl, cfg.protective_sl,
-                          cfg.config_version), (12.0, 6, False, False, 8))
+                          cfg.config_version), (12.0, 6, False, False, 9))
 
     async def test_v3_saved_config_disables_broker_protective_sl(self):
         saved = {**engine_module.asdict(self.engine.cfg), "config_version": 3, "protective_sl": True}
@@ -701,7 +701,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.engine, "_persist") as persist:
             self.engine._restore()
         self.assertFalse(self.engine.cfg.protective_sl)
-        self.assertEqual(self.engine.cfg.config_version, 8)
+        self.assertEqual(self.engine.cfg.config_version, 9)
         persist.assert_called()
 
     async def test_v4_live_config_moves_to_v5_rules(self):
@@ -715,8 +715,9 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.indices, cfg.score_model, cfg.min_score, cfg.sl_candle_minutes, cfg.expiry_block,
-                          cfg.exit_time, cfg.config_version), (["NIFTY"], "v8", 6, 15, "10:45-11:45", "15:15", 8))
-        self.assertTrue(cfg.first_touch_only and cfg.atm_fallback and cfg.max_affordable)
+                          cfg.exit_time, cfg.config_version), (["NIFTY"], "v8", 6, 15, "10:45-11:45", "15:15", 9))
+        self.assertTrue(cfg.first_touch_only and cfg.atm_fallback)
+        self.assertFalse(cfg.max_affordable)   # v9: fixed 1 lot instead of max-affordable sizing
         self.assertTrue(all(cfg.conditions[k] for k in v5.model_features("v8")))
         persist.assert_called()
         persist.reset_mock()
@@ -735,7 +736,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.score_model, cfg.min_score, cfg.config_version, cfg.skip_expiry_eve),
-                         ("v8", 6, 8, True))
+                         ("v8", 6, 9, True))
         self.assertTrue(cfg.conditions["f10_wall_room"])
         persist.assert_called()
 
@@ -746,7 +747,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.engine, "_persist") as persist:
             self.engine._restore()
         cfg = self.engine.cfg
-        self.assertEqual((cfg.score_model, cfg.min_score, cfg.config_version), ("v8", 6, 8))
+        self.assertEqual((cfg.score_model, cfg.min_score, cfg.config_version), ("v8", 6, 9))
         self.assertTrue(cfg.conditions["x_iv_rising"] and cfg.conditions["f19_bank_15m"])
         persist.assert_called()
 
@@ -1050,7 +1051,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         g.entry_accounts = ["master"]
         m = self.v5_metrics()
 
-        async def prep(leg, side):
+        async def prep(leg, side, exclude=None):
             leg.strike, leg.security_id, leg.prepared_side = 23250.0, 1, "CALL"
 
         async def itm_skip(leg, side):
@@ -1065,6 +1066,145 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         atm.assert_awaited_once()
         self.assertTrue(g.last_signal["consumed"])
         self.assertEqual(g.signal_ctx["NIFTY"]["candleLow"], 23480.0)   # SL = 15-min candle, not the 5-min one
+
+    def closed_trade(self, side, pnl, entry_time):
+        return {"date": algo_module.now_ist().date().isoformat(), "direction": side, "entryTime": entry_time,
+                "exitTime": "09:00:00", "entryPremium": 100.0, "exitPremium": 100.0 + pnl / 65, "quantity": 65,
+                "premiumPnl": pnl, "strike": 23500}
+
+    def test_first3_decision_modes(self):
+        g, eng = self.group, self.engine
+        g.entry_accounts = ["master"]
+        g.cfg.first3_rule = True
+        today, now = algo_module.now_ist().date().isoformat(), algo_module.now_ist()
+        cases = ((("CALL", "CALL", "CALL"), 1000.0, ("only", "CALL")),
+                 (("CALL", "CALL", "CALL"), -1000.0, ("flip", "PUT")),
+                 (("PUT", "PUT", "PUT"), -1000.0, ("flip", "CALL")),
+                 (("CALL", "PUT", "CALL"), -1000.0, ("normal", None)))
+        with patch.object(eng, "_log"), patch.object(g, "save_settings"):
+            for sides, pnl, expected in cases:
+                g.first3 = None
+                eng._today_trades = [self.closed_trade(s, pnl, f"10:0{i}:00") for i, s in enumerate(sides[:2])]
+                self.assertIsNone(g.first3_decision(today, now))   # only 2 trades: still deciding
+                eng._today_trades.append(self.closed_trade(sides[2], pnl, "10:02:00"))
+                d = g.first3_decision(today, now)
+                self.assertEqual((d["mode"], d["side"]), expected, sides)
+            # the decision is fixed for the day even if later trades change the average
+            eng._today_trades.append(self.closed_trade("PUT", 99999.0, "10:03:00"))
+            self.assertEqual(g.first3_decision(today, now)["mode"], "normal")
+
+    def test_first3_waits_while_a_first_trade_is_pending(self):
+        g, eng = self.group, self.engine
+        g.entry_accounts = ["master"]
+        g.cfg.first3_rule = True
+        eng._today_trades = [self.closed_trade("CALL", 500.0, f"10:0{i}:00") for i in range(2)]
+        g.slots["master"][1]._position = self.position(entry_time="10:05:00", execution_state="entry_pending")
+        g.slots["master"][1]._day = algo_module.now_ist().date().isoformat()
+        self.assertIsNone(g.first3_decision(algo_module.now_ist().date().isoformat(), algo_module.now_ist()))
+        eng._today_trades.append(self.closed_trade("CALL", 500.0, "10:02:00"))   # pending is now the 4th trade
+        self.assertEqual(g.first3_decision(algo_module.now_ist().date().isoformat(), algo_module.now_ist())["mode"],
+                         "only")
+
+    def test_unresolved_previous_day_position_is_not_a_today_trade(self):
+        g = self.group
+        slot = g.slots["master"][1]
+        slot._position, slot._day = self.position(), "2026-01-01"
+        self.assertEqual(g.account_trades_today("master", algo_module.now_ist().date().isoformat()), [])
+
+    async def dispatch_once(self, side="CALL", setup=None):
+        g, eng = self.group, self.engine
+        eng.enabled = True
+        g.entry_accounts = ["master"]
+        calls = []
+
+        async def prep(leg, s, exclude=None):
+            calls.append(exclude)
+            leg.strike, leg.security_id, leg.prepared_side = 23500.0, 7, s
+        entered = []
+
+        def fake_enter(engine):
+            async def run(leg, s):
+                entered.append((engine.slot, s))
+                engine._day = algo_module.now_ist().date().isoformat()
+                engine._position = self.position(option_type=s, security_id=7)
+            return run
+        patches = [patch.object(e, "_enter", side_effect=fake_enter(e)) for e in g.slots["master"]]
+        with patch.object(eng, "_prepare_contract", side_effect=prep), \
+                patch.object(engine_module.feed, "price", return_value=100.0), \
+                patch.object(g, "save_settings"), patch.object(eng, "_log"):
+            for p in patches:
+                p.start()
+            try:
+                await g._dispatch("NIFTY", side, self.v5_metrics(side))
+            finally:
+                for p in patches:
+                    p.stop()
+        return calls, entered
+
+    async def test_overlap_enters_in_a_free_slot_on_a_different_contract(self):
+        g = self.group
+        g.cfg.allow_overlap = True
+        self.engine._position = self.position(security_id=1)
+        calls, entered = await self.dispatch_once()
+        self.assertEqual(calls, [{1}])            # held contract excluded -> next-nearest strike
+        self.assertEqual(entered, [(1, "CALL")])  # slot 2 takes the trade, slot 1 keeps its position
+        self.assertFalse(g._position_blocks_entry())
+
+    async def test_without_overlap_open_position_blocks_and_no_slot_is_used(self):
+        self.engine._position = self.position(security_id=1)
+        self.assertTrue(self.group._position_blocks_entry())
+        _, entered = await self.dispatch_once()
+        self.assertEqual(entered, [])
+
+    async def test_budget_never_blocks_first_three_then_skips_when_short(self):
+        g, eng = self.group, self.engine
+        g.cfg.virtual_capital, g.cfg.allow_overlap = 40000.0, True
+        eng._today_trades = [self.closed_trade("CALL", -38000.0, "10:00:00"),
+                             self.closed_trade("PUT", 0.0, "10:01:00")]
+        _, entered = await self.dispatch_once()   # 3rd trade: taken even though the budget is spent
+        self.assertEqual(entered, [(0, "CALL")])
+        _, entered = await self.dispatch_once()   # 4th trade: Rs40k - 38k loss - open premium < 1 lot needed
+        self.assertEqual(entered, [])
+        self.assertIn("budget", g._blocked_recent[-1])
+        eng._today_trades[0]["premiumPnl"] = 0.0  # funds free up again -> next signal is traded
+        _, entered = await self.dispatch_once()
+        self.assertEqual(entered, [(1, "CALL")])
+
+    async def test_first3_only_skips_off_side_and_flip_buys_opposite_with_mirrored_stop(self):
+        g, eng = self.group, self.engine
+        g.cfg.first3_rule, g.cfg.allow_overlap = True, True
+        eng._today_trades = [self.closed_trade("CALL", 900.0, f"10:0{i}:00") for i in range(3)]
+        _, entered = await self.dispatch_once("PUT")
+        self.assertEqual((entered, g.first3["mode"]), ([], "only"))
+        g.first3 = None
+        eng._today_trades = [self.closed_trade("CALL", -900.0, f"10:0{i}:00") for i in range(3)]
+        _, entered = await self.dispatch_once("CALL")
+        self.assertEqual(entered, [(0, "PUT")])
+        ctx = g.signal_ctx["NIFTY"]
+        self.assertEqual((ctx["buySide"], ctx["flipDist"]), ("PUT", 40.0))   # 23520 - 15-min low 23480
+
+    async def test_fixed_lots_buys_exact_lots_only_when_balance_covers_premium(self):
+        eng = self.engine
+        eng.cfg.fixed_lots = 1
+        leg = DayLeg("NIFTY", option_ltp=100.0)
+        lot = engine_module.lot_size_for("NIFTY")
+        ok = await eng._size_position(leg, balance=100.0 * lot)
+        self.assertEqual((ok["lots"], ok["quantity"]), (1, lot))
+        short = await eng._size_position(leg, balance=100.0 * lot - 1)
+        self.assertEqual(short["lots"], 0)
+        self.assertIn("insufficient balance", short["reason"])
+
+    async def test_v8_config_moves_to_v9_overlap_first3_budget(self):
+        saved = {**engine_module.asdict(self.engine.cfg), "config_version": 8, "depth200_gate": True,
+                 "max_hold_minutes": 15, "strike_mode": "itm", "trade_limit": True}
+        with patch.object(self.engine._store, "load_state", return_value={"config": saved}), \
+                patch.object(self.engine, "_persist"):
+            self.engine._restore()
+        cfg = self.engine.cfg
+        self.assertEqual((cfg.allow_overlap, cfg.first3_rule, cfg.virtual_capital, cfg.fixed_lots, cfg.strike_mode,
+                          cfg.tbs_gate, cfg.depth200_gate, cfg.max_hold_minutes, cfg.trade_limit,
+                          cfg.config_version),
+                         (True, True, 40000.0, 1, "atm", True, False, 0, False, 9))
 
     async def test_breakout_history_records_skip_and_outcome(self):
         hist = self.group.history
@@ -1189,7 +1329,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.engine._position = self.position()
 
-        async def fake_prepare(leg, side):
+        async def fake_prepare(leg, side, exclude=None):
             leg.prepared_side, leg.security_id, leg.strike = side, 1, 23450.0
         m = {"candle": {"high": 23510.0, "low": 23470.0}, "spot": 23515.0, "triggerUp": 23510.5,
              "triggerDown": 23469.5, "checks": {"CALL": []}}
