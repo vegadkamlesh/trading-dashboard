@@ -435,6 +435,8 @@ function TradesPanel({ st }: { st: Algo2Status }) {
 }
 
 const NUM_FIELDS: Array<[string, string, number]> = [
+  ["virtual_capital", "Virtual budget Rs (after first 3, 0 = off)", 1000],
+  ["fixed_lots", "Fixed lots (0 = auto size)", 1],
   ["max_trades", "Max trades / day (only if limit ON)", 1],
   ["max_hold_minutes", "Hold limit (min, 0 = off)", 1],
   ["status_report_minutes", "Status report every (min, 0 = off)", 1],
@@ -466,7 +468,8 @@ function SettingsCard({ st, busy, call }: { st: Algo2Status; busy: boolean; call
     void call("/api/algo2/config", patch, "Algo 2 settings saved").then(() => setDraft({}));
   };
   const flag = (k: "data_sl" | "partial_booking" | "capital_sl_cap" | "stop_after_sl" | "priority_over_algo1"
-    | "trade_limit" | "oi_wall_target" | "first_touch_only" | "atm_fallback" | "skip_expiry_eve", label: string) => (
+    | "trade_limit" | "oi_wall_target" | "first_touch_only" | "atm_fallback" | "skip_expiry_eve" | "stop_after_loss"
+    | "allow_overlap" | "first3_rule" | "tbs_gate" | "depth200_gate", label: string) => (
     <label className="flex items-center gap-1 text-xs">
       <input type="checkbox" disabled={busy} checked={!!st.config[k]}
         onChange={(e) => call("/api/algo2/config", { [k]: e.target.checked }, `${label} ${e.target.checked ? "ON" : "OFF"}`)} />
@@ -492,10 +495,25 @@ function SettingsCard({ st, busy, call }: { st: Algo2Status; busy: boolean; call
           </label>
         ))}
       </div>
+      <div className="mt-3 text-xs font-semibold text-slate-300">Strategy (first-3 / virtual budget)</div>
+      <div className="mt-1 flex flex-wrap items-center gap-4">
+        {flag("tbs_gate", "TBS gate (buyers vs sellers must agree)")}
+        {flag("depth200_gate", "200-depth gate")}
+        {flag("allow_overlap", "Overlap: new signal while trades are open")}
+        {flag("first3_rule", "First-3 rule (only / flip / normal)")}
+        <label className="flex items-center gap-1 text-xs">Strike
+          <select className="input" disabled={busy} value={String(st.config.strike_mode ?? "itm")}
+            onChange={(e) => call("/api/algo2/config", { strike_mode: e.target.value }, `Strike mode ${e.target.value.toUpperCase()}`)}>
+            <option value="atm">ATM</option>
+            <option value="itm">ITM (target delta)</option>
+          </select>
+        </label>
+      </div>
       <div className="mt-3 text-xs font-semibold text-slate-300">Exit / risk switches</div>
       <div className="mt-1 flex flex-wrap items-center gap-4">
         {flag("trade_limit", `Daily trade limit (max ${st.config.max_trades})`)}
         {flag("stop_after_sl", "1st SL hit → no more trades today")}
+        {flag("stop_after_loss", "Any loss → no more trades today")}
         {flag("data_sl", "Data SL (OI trap exit)")}
         {flag("oi_wall_target", "Target at OI wall (OFF = R target)")}
         {flag("partial_booking", "T1 partial booking (70%)")}
@@ -555,7 +573,9 @@ function ExitRulesCard({ st }: { st: Algo2Status }) {
     `Target: ${c.oi_wall_target ? "highest-OI wall if ≥ 2R away, else 2R" : "2R (2 × candle stop distance on spot)"}. ${c.partial_booking ? `Book ${c.t1_pct}% there (1 lot = full exit), stop moves to cost, rest trails VWAP / T2.` : "Full exit at target."}`,
     c.max_hold_minutes > 0 ? `${c.max_hold_minutes}-minute rule: T1 not reached in ${c.max_hold_minutes} min → exit (theta).` : "Hold-time rule: OFF.",
     `Time exit: ${c.exit_time} (before Dhan INTRADAY auto square-off). New entries till ${c.entry_cutoff}, windows ${c.trade_windows}.`,
-    `Trades: ${c.trade_limit ? `max ${c.max_trades}/day` : "no daily limit"}, one at a time — next only after the previous one closes${c.stop_after_sl ? "; after any stop-loss exit no more trades today" : ""}.`,
+    `Trades: ${c.trade_limit ? `max ${c.max_trades}/day` : "no daily limit"}, ${c.allow_overlap ? "overlap ON — new signals enter while earlier trades are open (max 10 per account)" : "one at a time — next only after the previous one closes"}${c.stop_after_sl ? "; after any stop-loss exit no more trades today" : ""}${c.stop_after_loss ? "; after any loss no more trades today" : ""}.`,
+    c.first3_rule ? "First-3 rule: first 3 trades always taken; then all same side + avg ≥ 0 → only that side, all same side + avg < 0 → every signal buys the opposite side, mixed → normal." : "First-3 rule: OFF.",
+    Number(c.virtual_capital) > 0 ? `Virtual budget: Rs${Number(c.virtual_capital).toLocaleString("en-IN")} + today's net − open premium; from the 4th trade a signal is skipped if 1 entry costs more than this, and resumes once an exit frees budget.` : "Virtual budget: OFF.",
     `Priority over Algo 1: ${c.priority_over_algo1 ? "ON — if Algo 1's open LIVE trade leaves too little balance, Algo 1 is exited at market and Algo 2 enters as soon as that SELL fills" : "OFF — Algo 2 skips the signal when balance is short"}.`,
   ];
   return (
