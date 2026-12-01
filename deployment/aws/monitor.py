@@ -1,4 +1,4 @@
-"""Check scheduled EC2 and local dashboard health independently of the host."""
+"""Check dashboard availability and apply daily tokens in always-on mode."""
 
 import logging
 import os
@@ -16,6 +16,11 @@ logger.setLevel(logging.INFO)
 
 
 def expected_state(now: datetime) -> str:
+    mode = os.environ.get("RUNTIME_MODE", "scheduled")
+    if mode == "always-on":
+        return "running"
+    if mode != "scheduled":
+        raise ValueError(f"Unknown runtime mode: {mode}")
     if now.weekday() >= 5 or is_trading_holiday(now.date()):
         return "stopped"
     minute = now.hour * 60 + now.minute
@@ -83,8 +88,78 @@ def availability(ec2, ssm, instance_id: str, now: datetime) -> bool:
     return expected != "running" or dashboard_healthy(ssm, instance_id)
 
 
-def handler(_event, _context):
+TOKEN_APPLY_COMMAND = r"""set -eu
+exec 9>/run/trading-dashboard-token-apply.lock
+flock -w 10 9
+clock=$(TZ=Asia/Kolkata date +%H%M)
+if test "$clock" -lt 0705 || test "$clock" -ge 0710; then
+    echo "Refusing token maintenance outside 07:05-07:10 IST" >&2
+    exit 1
+fi
+systemctl is-active --quiet trading-dashboard.service
+set -a
+. /etc/trading-dashboard/dhan-sync.env
+set +a
+: "${DHAN_PARAMETER:?Dhan parameter is not configured}"
+: "${AWS_REGION:?AWS region is not configured}"
+modified=$(aws ssm get-parameter --region "$AWS_REGION" --name "$DHAN_PARAMETER" --query Parameter.LastModifiedDate --output text)
+minimum=$(TZ=Asia/Kolkata date -d "$(TZ=Asia/Kolkata date +%F) 07:00:00" +%s)
+if test "$(date -d "$modified" +%s)" -lt "$minimum"; then
+    echo "Dhan credentials were not refreshed today; refusing backend restart" >&2
+    exit 1
+fi
+install -d -m 0700 -o root -g root /var/lib/trading-maintenance
+marker=/var/lib/trading-maintenance/dhan-token-applied
+if test -f "$marker" && test "$(cat "$marker")" = "$modified"; then
+    curl -fsS --max-time 3 http://127.0.0.1:8080/api/health >/dev/null
+    echo "Today's Dhan credentials were already applied; backend is healthy"
+    exit 0
+fi
+/usr/bin/python3.11 /opt/trading/aws/sync_dhan_env.py
+systemctl restart trading-dashboard.service
+for attempt in $(seq 1 30); do
+    if systemctl is-active --quiet trading-dashboard.service &&
+       curl -fsS --max-time 3 http://127.0.0.1:8080/api/health >/dev/null; then
+        printf '%s\n' "$modified" > "$marker"
+        echo "Dhan credentials applied; backend health check passed"
+        exit 0
+    fi
+    sleep 2
+done
+echo "Backend failed its post-token-refresh health check" >&2
+exit 1
+"""
+
+
+def apply_daily_tokens(ssm, instance_id: str, now: datetime) -> None:
+    if os.environ.get("RUNTIME_MODE") != "always-on":
+        raise RuntimeError("Daily token application requires always-on mode")
+    if not 7 * 60 + 5 <= now.hour * 60 + now.minute < 7 * 60 + 10:
+        raise RuntimeError("Refusing token maintenance outside 07:05-07:10 IST")
+    command = ssm.send_command(
+        InstanceIds=[instance_id],
+        DocumentName="AWS-RunShellScript",
+        TimeoutSeconds=30,
+        Comment="Apply daily Dhan tokens and verify backend health",
+        Parameters={"commands": [TOKEN_APPLY_COMMAND], "executionTimeout": ["150"]},
+    )
+    command_id = command["Command"]["CommandId"]
+    ssm.get_waiter("command_executed").wait(
+        CommandId=command_id, InstanceId=instance_id,
+        WaiterConfig={"Delay": 3, "MaxAttempts": 55},
+    )
+    logger.info("Daily Dhan token application and backend health check succeeded")
+
+
+def handler(event, _context):
     instance_id = os.environ["INSTANCE_ID"]
+    if isinstance(event, dict) and "action" in event:
+        if event["action"] != "apply-dhan-tokens":
+            raise ValueError("Unknown monitor action")
+        apply_daily_tokens(
+            boto3.client("ssm"), instance_id, datetime.now(ZoneInfo("Asia/Kolkata")),
+        )
+        return
     healthy = availability(
         boto3.client("ec2"),
         boto3.client("ssm"),

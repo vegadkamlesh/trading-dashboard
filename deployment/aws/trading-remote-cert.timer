@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the remote dashboard certificate while the server is running
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2h
+AccuracySec=30s
+Unit=trading-remote-cert.service
+
+[Install]
+WantedBy=timers.target

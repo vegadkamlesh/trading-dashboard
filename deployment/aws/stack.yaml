@@ -32,6 +32,11 @@ Parameters:
     AllowedValues: ["true", "false"]
     Default: "false"
     Description: Enable only after mock deployment, alert, backup and access verification.
+  RuntimeMode:
+    Type: String
+    AllowedValues: [scheduled, always-on]
+    Default: scheduled
+    Description: Scheduled weekday EC2 operation or 24x7 operation with daily 07:05 backend token maintenance.
   CostReportsEnabled:
     Type: String
     AllowedValues: ["true", "false"]
@@ -64,6 +69,12 @@ Parameters:
 
 Conditions:
   AutomationOn: !Equals [!Ref AutomationEnabled, "true"]
+  PowerSchedulesOn: !And
+    - !Condition AutomationOn
+    - !Equals [!Ref RuntimeMode, scheduled]
+  AlwaysOnAutomation: !And
+    - !Condition AutomationOn
+    - !Equals [!Ref RuntimeMode, always-on]
   CostReportsOn: !Equals [!Ref CostReportsEnabled, "true"]
   DataAttachmentOn: !Equals [!Ref DataAttachmentEnabled, "true"]
   RecoverySafetyStopOn: !Not [!Equals [!Ref RecoveryStopAt, ""]]
@@ -598,7 +609,7 @@ Resources:
     Properties:
       Name: !Sub "${AWS::StackName}-weekday-start"
       Description: Request server start Monday to Friday at 09:00 India time unless NSE is on holiday.
-      State: !If [AutomationOn, ENABLED, DISABLED]
+      State: !If [PowerSchedulesOn, ENABLED, DISABLED]
       ScheduleExpression: "cron(0 9 ? * MON-FRI *)"
       ScheduleExpressionTimezone: Asia/Kolkata
       FlexibleTimeWindow:
@@ -757,7 +768,7 @@ Resources:
     Properties:
       Name: !Sub "${AWS::StackName}-weekday-stop"
       Description: Request hard server stop at 16:00 even when positions are unresolved.
-      State: !If [AutomationOn, ENABLED, DISABLED]
+      State: !If [PowerSchedulesOn, ENABLED, DISABLED]
       ScheduleExpression: "cron(0 16 ? * MON-FRI *)"
       ScheduleExpressionTimezone: Asia/Kolkata
       FlexibleTimeWindow:
@@ -948,14 +959,86 @@ Resources:
       Architectures: [arm64]
       Handler: monitor.handler
       Role: !GetAtt MonitorRole.Arn
-      Timeout: 35
+      Timeout: 180
       MemorySize: 128
       Environment:
         Variables:
           INSTANCE_ID: !Ref DashboardInstance
+          RUNTIME_MODE: !Ref RuntimeMode
       Code:
         S3Bucket: !Ref ArtifactBucket
         S3Key: !Ref LambdaArtifactKey
+
+  MonitorAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref MonitorFunction
+      Qualifier: "$LATEST"
+      MaximumEventAgeInSeconds: 120
+      MaximumRetryAttempts: 0
+
+  TokenApplySchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: apply-daily-tokens-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt MonitorFunction.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt SchedulerDeadLetterQueue.Arn
+
+  DailyTokenApply:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily-token-apply"
+      Description: Apply refreshed Dhan tokens at 07:05 IST without stopping EC2 or the UI proxy.
+      State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
+      ScheduleExpression: "cron(5 7 * * ? *)"
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt MonitorFunction.Arn
+        RoleArn: !GetAtt TokenApplySchedulerRole.Arn
+        Input: '{"action":"apply-dhan-tokens"}'
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 120
+          MaximumRetryAttempts: 0
+
+  MonitorFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-monitor-errors"
+      AlarmDescription: Health monitoring or daily Dhan token application failed; inspect Lambda and SSM output.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref MonitorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
 
   MonitorSchedule:
     Type: AWS::Events::Rule

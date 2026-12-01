@@ -1,0 +1,28 @@
+{
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/trading-remote/access.log",
+            "log_group_name": "__SYSTEM_LOG_GROUP__",
+            "log_stream_name": "{instance_id}/remote-access",
+            "timezone": "Local"
+          },
+          {
+            "file_path": "/var/log/trading-remote/oauth.log",
+            "log_group_name": "__SYSTEM_LOG_GROUP__",
+            "log_stream_name": "{instance_id}/remote-auth",
+            "timezone": "Local"
+          },
+          {
+            "file_path": "/var/log/trading-remote/renew.log",
+            "log_group_name": "__SYSTEM_LOG_GROUP__",
+            "log_stream_name": "{instance_id}/remote-renew",
+            "timezone": "Local"
+          }
+        ]
+      }
+    }
+  }
+}

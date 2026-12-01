@@ -1,0 +1,25 @@
+[Unit]
+Description=Remote dashboard Cognito authentication proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=trading-remote
+Group=trading-remote
+ExecStart=/usr/local/bin/trading-oauth2-proxy --config=/etc/trading-remote/oauth2-proxy.cfg
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+MemoryMax=128M
+CPUQuota=25%
+TasksMax=64
+StandardOutput=append:/var/log/trading-remote/oauth.log
+StandardError=append:/var/log/trading-remote/oauth.log
+
+[Install]
+WantedBy=multi-user.target

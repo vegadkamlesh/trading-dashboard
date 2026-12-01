@@ -1,4 +1,4 @@
-# Private AWS deployment
+# AWS deployment
 
 This deployment is for **one active backend** in `ap-south-1`. It initially
 uses synthetic Dhan credentials, an empty separate data volume, dry-run, PIN
@@ -18,10 +18,12 @@ or production-ready.
   A single server is not highly available. Validate memory, CPU credits and
   response times under realistic trading load; future strategies may need a
   larger instance.
-- One static public IPv4 for outbound requests. Its security group has **no
-  inbound rules**. Nginx and FastAPI listen only on loopback. Access the web UI
-  through an IAM-authorized SSM port-forwarding session, never a public app port.
-  The existing application login checks the broker token, not visitor identity.
+- The initial private stack has no inbound security-group rules; its Nginx
+  and FastAPI listen only on loopback and can be accessed through IAM-authorized
+  SSM port forwarding. An optional, separate remote-access stack opens ports
+  80 and 443 to an additional MFA-protected proxy on the primary IP. It does
+  not expose the private application port. The application's own login checks
+  the broker token, not visitor identity.
 - CloudWatch application/system logs (30 days), 7-day local debug logs, memory,
   disk, CPU-credit and EC2 alarms. Journals and trading audit retention have
   separate behavior from these debug logs. Detailed logs can contain financial
@@ -118,14 +120,16 @@ Stop the local backend first: never run two engines against one Dhan account.
 
 Dhan tokens last 24 hours. The `<stack>-token-refresh` Lambda runs every day
 at 07:00 IST, weekends and NSE holidays included, so a manually started server
-can be tested on non-trading days (the server itself still auto-starts only on
-trading days). It logs in with Dhan's TOTP API
+can be tested on non-trading days (in scheduled mode the server itself still
+auto-starts only on trading days). It logs in with Dhan's TOTP API
 (`auth.dhan.co/app/generateAccessToken`), checks each token with `/v2/profile`,
 writes only the token keys into `/<stack>/dhan` and posts the result to Telegram
 (never the token). An account that fails keeps its old token; the run raises
 the `<stack>-token-refresh` alarm. At 09:00 the service's `ExecStartPre` runs
 `sync_dhan_env.py` (as root, non-fatal), which copies the Dhan keys from
 `/<stack>/dhan` into `/opt/trading/backend/.env` before the app starts.
+In always-on mode, the daily 07:05 IST token-apply job synchronizes the refreshed
+credentials and briefly restarts only the backend; see the runtime mode below.
 
 One-time setup per account: Dhan Web → My Profile → DhanHQ Trading APIs →
 Setup TOTP; keep the secret key and add it to an authenticator app. Then:
@@ -160,6 +164,39 @@ OS default route. `/api/account/ip` with `X-Trading-Account: child` shows the IP
 Dhan sees for that account.
 
 ## Schedule and trading safety
+
+`RuntimeMode=scheduled` is the template default. The current operational choice
+is **`always-on`**: EC2 and both UI proxies remain running overnight, on weekends
+and on holidays. The weekday EC2 start/stop schedules are retained but disabled,
+and independent health monitoring expects a running, healthy backend at all times.
+Trading hours and strategy rules are unchanged; always-on does not mean 24-hour trading.
+Token refresh remains daily at 07:00 IST and the weekday 15:55 cost report is unchanged.
+
+At **07:05 IST every day**, a separate schedule applies freshly updated Dhan
+credentials and briefly restarts only `trading-dashboard`; the UI proxies and EC2
+stay up, but API calls can be unavailable during backend startup. This maintenance
+is allowed only from 07:05 to before 07:10 IST, requires the backend to already be
+running and the Dhan parameter to have been updated since 07:00 that day, and
+verifies backend health before marking that token version as applied. A host-side
+lock and persisted marker prevent duplicate successful applications. The job
+does not intentionally retry; failures raise the monitor Lambda error alarm and
+use the existing Telegram alert delivery. Check Lambda and SSM output on failure;
+the usual host health check does not validate broker authentication.
+
+Change runtime mode without modifying or restarting EC2:
+
+```powershell
+.\deployment\aws\.venv\Scripts\python.exe .\deployment\aws\deploy.py update-automation-infra --runtime-mode always-on --preview
+.\deployment\aws\.venv\Scripts\python.exe .\deployment\aws\deploy.py update-automation-infra --runtime-mode always-on --approved-automation-update
+```
+
+Use `--runtime-mode scheduled` with the same preview/approval steps to restore
+weekday power schedules and disable daily backend maintenance. Switching mode
+does not itself start or stop EC2; verify its state separately. `AutomationEnabled`
+remains enabled for monitoring and daily token refresh; do not disable it merely
+to remove the EC2 power schedule. Always-on incurs normal EC2 runtime charges.
+
+The following describes **scheduled mode**:
 
 The start/stop schedules are created **disabled**. Once verified and enabled,
 EventBridge Scheduler requests start at **09:00** and stop at **16:00
@@ -334,7 +371,104 @@ settings, the instance and schedule configuration unchanged. Afterward, invoke
 and inspect the affected function; a successful stack update alone does not
 prove that the function works.
 
-## Access and logs
+## Remote HTTPS access
+
+The separately managed `trading-dashboard-remote` stack provides
+`https://13.201.158.130/` while the instance is running. This is the existing
+primary Elastic IP, not a free AWS domain. It stays the same only while that
+Elastic IP remains allocated and associated; do not release or replace it
+without updating Dhan and the remote stack. The secondary IP and the
+per-account outbound routing remain separate. The address appears in public
+certificate-transparency logs.
+
+The public proxy listens on the primary private interface only. HTTP port 80
+serves certificate challenges and redirects other requests to HTTPS; port 443
+requires Cognito authentication before the UI or API reaches the private app.
+The Cognito-hosted login domain is provided by AWS. Self-registration is off:
+only `owner`, in the `dashboard-operators` group, is permitted by the proxy.
+Authorized AWS administrators and SSM operators still have their separate
+access. Losing or sharing a password or authenticator can compromise access;
+this is not a guarantee against phishing or denial of service. Protected UI,
+API and login-proxy requests have rate limits; lightweight redirects and the
+signed-out page do not. The separate processes have resource limits, but a
+large flood can still affect the small trading instance.
+
+Create the owner **once** in an interactive terminal using the administrator
+profile. The command prompts twice without echoing the password; choose a
+unique password of at least 16 characters, with uppercase, lowercase, a number
+and a symbol. It refuses to overwrite an existing owner.
+
+```powershell
+.\deployment\aws\.venv\Scripts\python.exe .\deployment\aws\remote_set_password.py
+```
+
+Visit the HTTPS URL, sign in as `owner`, and scan the QR code with a **new**
+authenticator entry, separate from Dhan's TOTP. Enter the code only on the AWS
+login page. Never share the password, QR code, secret key or one-time codes.
+After Cognito login, **Connect to Dhan** validates the server's existing token;
+it is not a second visitor password. Dashboard **Logout** clears the app and
+proxy cookies and signs out of Cognito. The remote cookie lasts at most eight
+hours; a later request requires another Cognito sign-in. Disabling a Cognito
+user or removing its group does not immediately invalidate an already-issued
+proxy cookie. In a compromise, an administrator must also rotate
+`/etc/trading-remote/cookie-secret` and restart only the remote OAuth service,
+which invalidates all remote sessions.
+
+If account creation reports an incomplete owner, an administrator must inspect
+the user pool before retrying; do not blindly delete or reset an existing
+owner. Password/MFA recovery is administrator-controlled, so keep secure AWS
+administrator access. If the deployment profile has expired, refresh it with
+`aws login --profile trading-deploy` before running the setup.
+
+In scheduled runtime mode, the holiday-aware weekday 09:00 start and 16:00 stop
+schedules also control the remote UI: it is unavailable while EC2 is stopped.
+In the current always-on mode these power schedules are disabled; the same UI
+URL remains available 24x7 while EC2 is healthy. Daily 07:00 Dhan token refresh
+continues, followed by a brief backend-only restart at 07:05 in always-on mode.
+A manual start in scheduled mode on weekends or holidays must be stopped
+explicitly when finished; it incurs normal runtime charges. Boot and service
+readiness take additional time.
+
+Let's Encrypt IP certificates are free but valid for only **160 hours**.
+`trading-remote-cert.timer` checks renewal every two hours while running and
+two minutes after boot. Port 80 must stay reachable for HTTP validation. After
+an extended shutdown the certificate may expire; the browser will reject HTTPS
+until the server has started and successfully renewed it. Never bypass a
+browser certificate warning. A renewal or edge-auth check failure emits
+`REMOTE_CERT_FAILURE` to the existing system log group and triggers the
+`trading-dashboard-remote-certificate` CloudWatch alarm. The timer cannot run
+or raise this alarm while the host is stopped.
+
+For diagnosis, use authorized SSM access and inspect:
+
+```bash
+systemctl status trading-remote-nginx trading-remote-oauth trading-remote-cert.timer
+journalctl -u trading-remote-cert.service --since today --no-pager
+openssl x509 -in /etc/letsencrypt/live/13.201.158.130/cert.pem -noout -enddate
+```
+
+The system log group has `remote-access`, `remote-auth` and `remote-renew`
+streams for each instance; remote Nginx errors also go to the existing Nginx
+error log. Access logs omit query strings. Restrict log access. For an
+incident, an administrator can use a reviewed CloudFormation change set to set
+`AllowHttps=false` in the remote stack, removing only its HTTPS ingress.
+This blocks remote access without intentionally stopping the trading service;
+recheck the change set and current positions first. Do not change IP bindings
+or restart trading during market hours. The installer intentionally refuses
+to overwrite an existing installation or run with public ingress open.
+
+No new domain or Elastic IP is purchased for this feature. Cognito Essentials
+direct sign-in shares a 10,000-monthly-active-user free tier per AWS account
+or organization; other usage can consume it. The additional CloudWatch custom
+metric, alarm, logs and network traffic can add charges depending on region,
+usage and remaining free tier. The two existing Elastic IPs continue to be
+billed even when EC2 is stopped. At the published Mumbai rates, one standard
+alarm metric and one custom metric cost about USD 0.40/month together if the
+free tier is exhausted; logs, traffic and tax are extra. The two existing IPs
+are about USD 7.20 per 30 days combined, not a new remote-access charge.
+Check AWS Billing for actual charges and tax.
+
+## Private access and logs
 
 The stack creates a separate IAM user named `<stack>-operator` without a console
 password, access keys or an MFA device. Its role trust allows **only that user

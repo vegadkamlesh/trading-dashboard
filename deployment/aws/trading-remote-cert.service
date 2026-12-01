@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew and check the remote dashboard IP certificate
+Wants=network-online.target
+After=network-online.target trading-remote-nginx.service trading-remote-oauth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/trading-remote-cert-check
+TimeoutStartSec=600
+CPUQuota=20%
+MemoryMax=256M

@@ -975,6 +975,7 @@ AUTOMATION_INFRA_CHANGES = {
     "MonitorSchedule", "MonitorInvocationPermission", "CostReportFunction", "CostReportSchedulerRole",
     "WeekdayCostReport", "TokenRefreshLogGroup", "TokenRefreshRole", "TokenRefreshFunction",
     "TokenRefreshAsyncConfig", "TokenRefreshSchedulerRole", "WeekdayTokenRefresh", "TokenRefreshFailureAlarm",
+    "WeekdayStop", "MonitorAsyncConfig", "TokenApplySchedulerRole", "DailyTokenApply", "MonitorFailureAlarm",
 }
 
 
@@ -984,13 +985,26 @@ def assert_safe_automation_infra_update(changes: list[dict]) -> None:
         name = change["ResourceChange"]["LogicalResourceId"]
         if name not in AUTOMATION_INFRA_CHANGES:
             raise RuntimeError(f"Refusing an unexpected automation infrastructure change to {name}")
+        if name == "WeekdayStop":
+            resource = change["ResourceChange"]
+            details = resource.get("Details", [])
+            if (
+                resource["Action"] != "Modify" or resource.get("Replacement") != "False"
+                or not details
+                or any(detail.get("Target", {}).get("Name") != "State" for detail in details)
+            ):
+                raise RuntimeError("Only the weekday stop schedule's enabled state may change")
 
 
-def update_automation_infra(profile: str, stack: str, confirmed: bool, preview: bool) -> None:
+def update_automation_infra(
+    profile: str, stack: str, confirmed: bool, preview: bool, *, runtime_mode: str | None = None,
+) -> None:
     if not confirmed and not preview:
         raise ValueError("Confirm the holiday start-gate and Lambda update, or use --preview")
     if not STACK_NAME.fullmatch(stack):
         raise ValueError("Invalid stack name")
+    if runtime_mode is not None and runtime_mode not in ("scheduled", "always-on"):
+        raise ValueError("Invalid runtime mode")
     session = boto3.Session(profile_name=profile, region_name=REGION)
     cloudformation = session.client("cloudformation")
     current = cloudformation.describe_stacks(StackName=stack)["Stacks"][0]
@@ -1004,10 +1018,14 @@ def update_automation_infra(profile: str, stack: str, confirmed: bool, preview: 
     create_or_verify_bucket(s3, values["ArtifactBucket"], account_id, REGION)
     key = upload_artifact(s3, values["ArtifactBucket"], stack, "lambda", lambda_archive())
     params = [
-        {"ParameterKey": name, "ParameterValue": key}
-        if name == "LambdaArtifactKey" else {"ParameterKey": name, "UsePreviousValue": True}
+        {"ParameterKey": name, "ParameterValue": key} if name == "LambdaArtifactKey" else
+        {"ParameterKey": name, "ParameterValue": runtime_mode}
+        if name == "RuntimeMode" and runtime_mode is not None else
+        {"ParameterKey": name, "UsePreviousValue": True}
         for name in values
     ]
+    if runtime_mode is not None and "RuntimeMode" not in values:
+        params.append({"ParameterKey": "RuntimeMode", "ParameterValue": runtime_mode})
     template = (HERE / "stack.yaml").read_text(encoding="utf-8")
     cloudformation.validate_template(TemplateBody=template)
     execute_reviewed_update(
@@ -1015,7 +1033,20 @@ def update_automation_infra(profile: str, stack: str, confirmed: bool, preview: 
         review=assert_safe_automation_infra_update, preview_only=preview,
     )
     if not preview:
-        print("Holiday-aware start gate and Lambda artifact updated without changing the instance")
+        if runtime_mode is not None:
+            state = "ENABLED" if runtime_mode == "scheduled" and values["AutomationEnabled"] == "true" else "DISABLED"
+            scheduler = session.client("scheduler")
+            for suffix in ("weekday-start", "weekday-stop"):
+                if scheduler.get_schedule(Name=f"{stack}-{suffix}")["State"] != state:
+                    raise RuntimeError(f"The {suffix} schedule did not adopt the runtime mode")
+            daily_state = "ENABLED" if runtime_mode == "always-on" and values["AutomationEnabled"] == "true" else "DISABLED"
+            if scheduler.get_schedule(Name=f"{stack}-daily-token-apply")["State"] != daily_state:
+                raise RuntimeError("The daily token-apply schedule did not adopt the runtime mode")
+            config = session.client("lambda").get_function_configuration(FunctionName=f"{stack}-monitor")
+            if config["Environment"]["Variables"].get("RUNTIME_MODE") != runtime_mode:
+                raise RuntimeError("Health monitoring did not adopt the runtime mode")
+            print(f"Runtime mode verified: {runtime_mode}")
+        print("Automation infrastructure and Lambda artifact updated without changing the instance")
 
 
 def assert_safe_recovery_stop_removal(changes: list[dict]) -> None:
@@ -1694,7 +1725,7 @@ def enable_automation(profile: str, stack: str, confirmed: bool) -> None:
         else:
             params.append({"ParameterKey": param["ParameterKey"], "UsePreviousValue": True})
     execute_reviewed_update(cloudformation, stack, params, forbid_instance_change=True)
-    print("Weekday schedules and independent health monitoring enabled")
+    print(f"Automation and independent health monitoring enabled ({values.get('RuntimeMode', 'scheduled')})")
 
 
 def enable_cost_report(profile: str, stack: str, confirmed: bool) -> None:
@@ -1984,6 +2015,7 @@ def main() -> None:
     automation_infra = subparsers.add_parser("update-automation-infra")
     automation_infra.add_argument("--approved-automation-update", action="store_true")
     automation_infra.add_argument("--preview", action="store_true", help="Review the AWS change set without applying it")
+    automation_infra.add_argument("--runtime-mode", choices=("scheduled", "always-on"))
     subparsers.add_parser("remove-recovery-stop")
     operator = subparsers.add_parser("setup-mock-operator")
     operator.add_argument("--approved-operator-setup", action="store_true")
@@ -2031,7 +2063,10 @@ def main() -> None:
     elif args.command == "update-mock-lambda":
         update_mock_lambda_artifact(args.profile, args.stack, args.approved_mock_lambda_update)
     elif args.command == "update-automation-infra":
-        update_automation_infra(args.profile, args.stack, args.approved_automation_update, args.preview)
+        update_automation_infra(
+            args.profile, args.stack, args.approved_automation_update, args.preview,
+            runtime_mode=args.runtime_mode,
+        )
     elif args.command == "remove-recovery-stop":
         remove_recovery_stop(args.profile, args.stack)
     elif args.command == "setup-mock-operator":

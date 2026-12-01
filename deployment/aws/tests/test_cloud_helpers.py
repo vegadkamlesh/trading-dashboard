@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, WaiterError
 from botocore.stub import ANY, Stubber
 
 
@@ -71,6 +71,100 @@ class CloudHelpersTest(unittest.TestCase):
             with self.subTest(now=now):
                 self.assertEqual(start_gate.decide(now), expected)
 
+    def test_always_on_checks_service_health_overnight_weekends_and_holidays(self):
+        tz = ZoneInfo("Asia/Kolkata")
+        ec2 = Mock()
+        ec2.describe_instances.return_value = {
+            "Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]
+        }
+        cases = [
+            datetime(2026, 12, 1, 23, 0, tzinfo=tz),
+            datetime(2026, 12, 5, 9, 0, tzinfo=tz),
+            datetime(2026, 12, 25, 16, 5, tzinfo=tz),
+        ]
+        with (
+            patch.dict("os.environ", {"RUNTIME_MODE": "always-on"}),
+            patch.object(monitor, "dashboard_healthy", return_value=True) as health,
+        ):
+            for now in cases:
+                self.assertEqual(monitor.expected_state(now), "running")
+                self.assertTrue(monitor.availability(ec2, None, "i-example", now))
+            self.assertEqual(health.call_count, len(cases))
+            ec2.describe_instances.return_value["Reservations"][0]["Instances"][0]["State"]["Name"] = "stopped"
+            self.assertFalse(monitor.availability(ec2, None, "i-example", cases[0]))
+        with patch.dict("os.environ", {"RUNTIME_MODE": "invalid"}), self.assertRaises(ValueError):
+            monitor.expected_state(cases[0])
+
+    def test_daily_tokens_require_always_on_and_pre_market_window(self):
+        ssm = Mock()
+        tz = ZoneInfo("Asia/Kolkata")
+        with patch.dict("os.environ", {"RUNTIME_MODE": "always-on"}):
+            for hour, minute in ((7, 4), (7, 10), (10, 0)):
+                with self.subTest(hour=hour, minute=minute), self.assertRaises(RuntimeError):
+                    monitor.apply_daily_tokens(ssm, "i-example", datetime(2026, 12, 2, hour, minute, tzinfo=tz))
+        with patch.dict("os.environ", {"RUNTIME_MODE": "scheduled"}), self.assertRaises(RuntimeError):
+            monitor.apply_daily_tokens(ssm, "i-example", datetime(2026, 12, 2, 7, 5, tzinfo=tz))
+        ssm.send_command.assert_not_called()
+
+    def test_daily_tokens_wait_for_command_and_surface_failure(self):
+        ssm = Mock()
+        ssm.send_command.return_value = {"Command": {"CommandId": "command"}}
+        now = datetime(2026, 12, 5, 7, 5, tzinfo=ZoneInfo("Asia/Kolkata"))
+        with patch.dict("os.environ", {"RUNTIME_MODE": "always-on"}):
+            monitor.apply_daily_tokens(ssm, "i-example", now)
+            ssm.get_waiter.return_value.wait.assert_called_once_with(
+                CommandId="command", InstanceId="i-example", WaiterConfig={"Delay": 3, "MaxAttempts": 55},
+            )
+            ssm.get_waiter.return_value.wait.side_effect = WaiterError("command_executed", "failed", {})
+            with self.assertRaises(WaiterError):
+                monitor.apply_daily_tokens(ssm, "i-example", now)
+
+    def test_monitor_routes_daily_token_job_without_publishing_health_success(self):
+        ssm = Mock()
+        with (
+            patch.dict("os.environ", {"INSTANCE_ID": "i-example"}),
+            patch.object(monitor.boto3, "client", return_value=ssm) as client,
+            patch.object(monitor, "apply_daily_tokens") as apply,
+        ):
+            monitor.handler({"action": "apply-dhan-tokens"}, None)
+            self.assertEqual(apply.call_args.args[:2], (ssm, "i-example"))
+            client.assert_called_once_with("ssm")
+            apply.side_effect = RuntimeError("maintenance failed")
+            with self.assertRaises(RuntimeError):
+                monitor.handler({"action": "apply-dhan-tokens"}, None)
+            with self.assertRaises(ValueError):
+                monitor.handler({"action": "unknown"}, None)
+
+    def test_runtime_mode_deployment_preserves_other_parameters(self):
+        cloudformation = Mock()
+        cloudformation.describe_stacks.return_value = {"Stacks": [{
+            "StackStatus": "UPDATE_COMPLETE",
+            "Parameters": [
+                {"ParameterKey": "LambdaArtifactKey", "ParameterValue": "old"},
+                {"ParameterKey": "ArtifactBucket", "ParameterValue": "bucket"},
+                {"ParameterKey": "AutomationEnabled", "ParameterValue": "true"},
+                {"ParameterKey": "CostReportsEnabled", "ParameterValue": "true"},
+            ],
+        }]}
+        session = Mock()
+        sts = Mock()
+        sts.get_caller_identity.return_value = {"Account": "123456789012"}
+        clients = {"cloudformation": cloudformation, "sts": sts, "s3": Mock()}
+        session.client.side_effect = clients.__getitem__
+        with (
+            patch.object(deploy.boto3, "Session", return_value=session),
+            patch.object(deploy, "create_or_verify_bucket"),
+            patch.object(deploy, "upload_artifact", return_value="new"),
+            patch.object(deploy, "execute_reviewed_update") as execute,
+        ):
+            deploy.update_automation_infra("p", "trading-dashboard", False, True, runtime_mode="always-on")
+        params = {p["ParameterKey"]: p for p in execute.call_args.args[2]}
+        self.assertEqual(params["RuntimeMode"]["ParameterValue"], "always-on")
+        self.assertEqual(params["LambdaArtifactKey"]["ParameterValue"], "new")
+        for name in ("AutomationEnabled", "CostReportsEnabled", "ArtifactBucket"):
+            self.assertTrue(params[name]["UsePreviousValue"])
+        self.assertTrue(execute.call_args.kwargs["preview_only"])
+
     def test_start_gate_handler_starts_only_on_trading_days(self):
         ec2 = Mock()
         clients = {"ec2": ec2, "ssm": Mock()}
@@ -110,6 +204,17 @@ class CloudHelpersTest(unittest.TestCase):
         ):
             with self.subTest(unsafe=unsafe), self.assertRaises(RuntimeError):
                 deploy.assert_safe_automation_infra_update(unsafe)
+
+    def test_runtime_mode_review_limits_stop_schedule_changes_to_state(self):
+        change = {"ResourceChange": {
+            "LogicalResourceId": "WeekdayStop", "Action": "Modify", "Replacement": "False",
+            "Details": [{"Target": {"Name": "State"}}],
+        }}
+        deploy.assert_safe_automation_infra_update([change])
+        for target in ("Target", "ScheduleExpression"):
+            change["ResourceChange"]["Details"] = [{"Target": {"Name": target}}]
+            with self.subTest(target=target), self.assertRaises(RuntimeError):
+                deploy.assert_safe_automation_infra_update([change])
 
     def test_sns_messages_do_not_forward_raw_payload(self):
         text = alerts.notification_text(

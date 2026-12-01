@@ -1,0 +1,186 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Isolated identity and opt-in ingress for the remote trading dashboard.
+
+Parameters:
+  PublicIp:
+    Type: String
+    Description: Existing primary Elastic IP; this stack never allocates or changes an IP.
+    AllowedPattern: '([0-9]{1,3}\.){3}[0-9]{1,3}'
+  DomainPrefix:
+    Type: String
+    AllowedPattern: '[a-z0-9]([a-z0-9-]*[a-z0-9])?'
+    MaxLength: 63
+  InstanceRoleName:
+    Type: String
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  ArtifactBucket:
+    Type: String
+  SystemLogGroupName:
+    Type: String
+  AlertTopicArn:
+    Type: String
+  AllowHttp:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  AllowHttps:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
+Conditions:
+  HttpEnabled: !Equals [!Ref AllowHttp, "true"]
+  HttpsEnabled: !Equals [!Ref AllowHttps, "true"]
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-operators"
+      UserPoolTier: ESSENTIALS
+      UsernameConfiguration:
+        CaseSensitive: false
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: admin_only
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 16
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 1
+      MfaConfiguration: "ON"
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+
+  OperatorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: dashboard-operators
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: dashboard-remote
+      GenerateSecret: true
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid]
+      CallbackURLs:
+        - !Sub "https://${PublicIp}/oauth2/callback"
+      LogoutURLs:
+        - !Sub "https://${PublicIp}/signed-out"
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      AccessTokenValidity: 8
+      IdTokenValidity: 8
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Ref DomainPrefix
+      ManagedLoginVersion: 2
+
+  LoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientId: !Ref UserPoolClient
+      UseCognitoProvidedValues: true
+
+  RemoteSecretRead:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-oidc-secret"
+      Roles: [!Ref InstanceRoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/oidc-client"
+          - Effect: Allow
+            Action: kms:Decrypt
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+                kms:EncryptionContext:PARAMETER_ARN: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/oidc-client"
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${ArtifactBucket}/remote/frontend/*"
+
+  HttpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HttpEnabled
+    Properties:
+      GroupId: !Ref SecurityGroupId
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: 0.0.0.0/0
+      Description: ACME IP certificate validation only
+
+  HttpsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HttpsEnabled
+    Properties:
+      GroupId: !Ref SecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: 0.0.0.0/0
+      Description: MFA-protected dashboard over HTTPS
+
+  CertificateFailureMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref SystemLogGroupName
+      FilterPattern: '"REMOTE_CERT_FAILURE"'
+      MetricTransformations:
+        - MetricNamespace: TradingDashboard/RemoteAccess
+          MetricName: CertificateFailure
+          MetricValue: "1"
+          DefaultValue: 0
+
+  CertificateFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-certificate"
+      AlarmDescription: Remote dashboard certificate renewal or authenticated edge health failed.
+      Namespace: TradingDashboard/RemoteAccess
+      MetricName: CertificateFailure
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopicArn]
+
+Outputs:
+  UserPoolId:
+    Value: !Ref UserPool
+  ClientId:
+    Value: !Ref UserPoolClient
+  LoginDomain:
+    Value: !Sub "${DomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
+  DashboardUrl:
+    Value: !Sub "https://${PublicIp}/"

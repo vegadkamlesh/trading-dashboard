@@ -45,6 +45,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
+  if (res.headers.get("X-Remote-Signout") === "1") {
+    window.location.assign("/remote-logout");
+  } else if (res.headers.get("X-Remote-Auth") === "required") {
+    window.location.assign("/");
+  }
+
   const text = await res.text();
   const data = (text ? safeJson(text) : null) as Record<string, unknown> | null;
 
