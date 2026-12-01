@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import HTTPException
 
 import app.algo as algo_module
-from app.algo import DayLeg
+from app.algo import IST, DayLeg
 from app.algo2 import calculations as calc
 from app.algo2 import daily_cache
 from app.algo2 import engine as engine_module
@@ -323,6 +323,29 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump({"dryRun": False, "enabled": True, "configVersion": 8}, fh)
         self.assertFalse(Algo2Group(self.tmp.name).dry_run)   # operator chose LIVE after the v8 move
+
+    async def test_daily_0900_reset_restores_saved_default_live_and_on(self):
+        self.group.save_baseline()
+        self.group.set_config({"max_hold_minutes": 15, "depth200_gate": True})
+        self.group.dry_run = True
+        self.assertIn("mode: PAPER -> LIVE", self.group.baseline_diff())
+        arm = AsyncMock()
+        with patch.object(self.group, "set_enabled", arm):
+            for when in (datetime(2026, 12, 2, 8, 59, tzinfo=IST), datetime(2026, 12, 5, 9, 1, tzinfo=IST)):
+                await self.group.daily_reset(when)   # before 09:00 / Saturday: nothing happens
+            self.assertTrue(self.group.dry_run)
+            await self.group.daily_reset(datetime(2026, 12, 2, 9, 0, 5, tzinfo=IST))
+            self.assertFalse(self.group.dry_run)
+            for account in ("master", "child"):
+                cfg = self.group.items[account].cfg
+                self.assertEqual((cfg.max_hold_minutes, cfg.depth200_gate), (0, False), account)
+            arm.assert_awaited_once_with(True)
+            self.assertEqual(self.group.reset_day, "2026-12-02")
+            # Operator changes after the reset stay for the rest of the day.
+            self.group.set_config({"max_hold_minutes": 20})
+            await self.group.daily_reset(datetime(2026, 12, 2, 9, 5, tzinfo=IST))
+            self.assertEqual(self.group.cfg.max_hold_minutes, 20)
+        self.assertEqual(Algo2Group(self.tmp.name).reset_day, "2026-12-02")
 
     def test_depth200_gate_and_hold_settings_persist_for_both_accounts(self):
         self.group.set_config({"tbs_gate": True, "depth200_gate": True, "max_hold_minutes": 15})

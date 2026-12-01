@@ -119,6 +119,12 @@ async def set_config(patch: ConfigPatch, _session: str = Depends(require_session
     return group.set_config(patch.model_dump(exclude_none=True))
 
 
+@router.post("/baseline")
+async def save_baseline(_session: str = Depends(require_session),
+                        _csrf: None = Depends(require_csrf)) -> Dict[str, Any]:
+    return group.save_baseline()
+
+
 @router.post("/exit")
 async def panic_exit(_session: str = Depends(require_session),
                      _csrf: None = Depends(require_csrf)) -> Dict[str, Any]:

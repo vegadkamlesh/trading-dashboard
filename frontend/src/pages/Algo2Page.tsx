@@ -80,7 +80,14 @@ interface Algo2Status {
   reports: Array<{ time: string; text: string }>;
   slStop: string | null;
   first3?: First3 | null;
+  baseline?: Baseline | null;
   accounts: Record<Account, AccountState>;
+}
+
+interface Baseline {
+  savedAt: string | null; accounts: Account[] | null; outdated: boolean; diff: string[];
+  resetDay: string | null; resetAt: string;
+  lastReset: { day: string; time: string; ok: boolean; changes: string[]; error?: string; warning?: string } | null;
 }
 
 const n = (v: number | null | undefined, d = 2) =>
@@ -246,6 +253,33 @@ function ControlBar({ st, busy, anyOpen, call }: {
       <span className="w-full text-[11px] text-slate-500">
         Server {st.serverTime} · INTRADAY product only (Algo 1 stays MARGIN) · Paper/Live and ON/OFF here never affect Algo 1.
       </span>
+      <BaselineBar st={st} busy={busy} call={call} />
+    </div>
+  );
+}
+
+function BaselineBar({ st, busy, call }: {
+  st: Algo2Status; busy: boolean; call: (p: string, b?: unknown, l?: string) => Promise<void>;
+}) {
+  const b = st.baseline;
+  const save = () => {
+    if (!window.confirm("Save the CURRENT Algo 2 settings (Master + Child) and selected accounts as the default? "
+      + "Every trading day at 09:00 Algo 2 is reset to this default, LIVE and ON.")) return;
+    void call("/api/algo2/baseline", undefined, "Algo 2 default saved");
+  };
+  const last = b?.lastReset;
+  return (
+    <div className="flex w-full flex-wrap items-center gap-2 border-t border-slate-800 pt-2 text-[11px]">
+      <span className="text-slate-300">⏰ Daily {b?.resetAt ?? "09:00"} reset → default settings, LIVE, ON
+        {b?.accounts ? ` (${b.accounts.join(" + ")})` : ""}</span>
+      <span className="text-slate-500">· default saved {b?.savedAt ?? "never"}</span>
+      {b && (b.diff.length
+        ? <span className="text-amber-300" title={b.diff.join("\n")}>· {b.diff.length} change(s) vs default (restored at next {b.resetAt})</span>
+        : <span className="text-emerald-400">· matches default</span>)}
+      {b?.outdated && <span className="text-rose-300">· default is from an older version, save again</span>}
+      {last && <span className={last.ok ? "text-slate-500" : "text-rose-300"}>
+        · last reset {last.day} {last.time}: {last.ok ? `${last.changes.length} restored` : last.error}</span>}
+      <button className="btn-ghost ml-auto" disabled={busy} onClick={save}>💾 Save current as default</button>
     </div>
   );
 }

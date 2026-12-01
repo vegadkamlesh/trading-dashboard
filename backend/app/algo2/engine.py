@@ -101,6 +101,7 @@ CONFIG_VERSION = 10  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v10: lots per day from the opening balance, 1 per Rs 40k, max 3 (2026-11-29)
 SCORE_MODELS = ("classic", "v5", "v7", "v8")
 FEATURE_MODELS = ("v5", "v7", "v8")   # models built on score_v5 features, gates and the 15-min candle stop
+DAILY_RESET_START, DAILY_RESET_END = 9 * 60, 9 * 60 + 15   # 09:00-09:15 IST: restore the saved default
 MAX_SLOTS = 10        # open positions per account when allow_overlap is on (one engine per position)
 FIRST3_TRADES = 3     # trades that are always taken and decide the rest of the day (first3_rule)
 OPPOSITE = {"CALL": "PUT", "PUT": "CALL"}
@@ -1148,6 +1149,10 @@ class Algo2Group:
         self.first3: Optional[Dict[str, Any]] = None   # today's first-3 decision (first3_rule)
         self.day_plan: Optional[Dict[str, Any]] = None  # today's opening balance -> lots per account (max_day_lots)
         self._plan_retry_at = 0.0
+        self.reset_day: Optional[str] = None            # last day the 09:00 default reset ran
+        self.last_reset: Optional[Dict[str, Any]] = None
+        self.baseline_path = os.path.join(directory, "baseline.json")
+        self.baseline: Optional[Dict[str, Any]] = self._load_baseline()
         self._load_settings()
         self.items: Dict[AccountId, Algo2Engine] = {a: Algo2Engine(self, a) for a in ACCOUNT_IDS}
         # items[a] is slot 1; extra slots each hold one more overlapping position (allow_overlap).
@@ -1204,13 +1209,16 @@ class Algo2Group:
         self.first3 = first3 if isinstance(first3, dict) and first3.get("day") else None
         plan = data.get("dayPlan")
         self.day_plan = plan if isinstance(plan, dict) and plan.get("day") else None
+        self.reset_day = data.get("resetDay")
+        reset = data.get("lastReset")
+        self.last_reset = reset if isinstance(reset, dict) else None
 
     def save_settings(self) -> None:
         tmp = self.settings_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"dryRun": self.dry_run, "enabled": self.enabled, "accounts": list(self.entry_accounts),
                        "signalDay": self.signal_day, "signalCount": self.signal_count, "first3": self.first3,
-                       "dayPlan": self.day_plan,
+                       "dayPlan": self.day_plan, "resetDay": self.reset_day, "lastReset": self.last_reset,
                        "savedDay": base.now_ist().date().isoformat(), "configVersion": CONFIG_VERSION}, fh, indent=2)
         os.replace(tmp, self.settings_path)
 
@@ -1272,6 +1280,8 @@ class Algo2Group:
         if self.master.cfg.product_type != "INTRADAY":
             self.master.cfg.product_type = "INTRADAY"
         self.sync_slots()
+        if self.baseline is None:
+            self.save_baseline(reason="first start: current settings")
         feed.add_listener(self.on_tick)
         if self.saved_enabled:
             await self._rearm_after_restart()
@@ -1393,6 +1403,126 @@ class Algo2Group:
         self.sync_slots()
         self.news.window_minutes = self.cfg.event_window_minutes
         return self.status()
+
+    # ------------------------------------------------- saved default (09:00 reset)
+    def _load_baseline(self) -> Optional[Dict[str, Any]]:
+        try:
+            with open(self.baseline_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) and isinstance(data.get("configs"), dict) else None
+
+    def save_baseline(self, reason: str = "operator") -> Dict[str, Any]:
+        """Current config (per account) + selected accounts become the default restored at 09:00 IST."""
+        data = {"savedAt": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "configVersion": CONFIG_VERSION,
+                "accounts": list(self.entry_accounts),
+                "configs": {a: asdict(self.items[a].cfg) for a in ACCOUNT_IDS}}
+        tmp = self.baseline_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, self.baseline_path)
+        self.baseline = data
+        with account_scope("master"):
+            self.master._log(f"Algo 2 default settings saved ({reason}); restored daily at 09:00 IST "
+                             f"with LIVE + ON for {', '.join(data['accounts'])}.", level="info", shared=True)
+        return self.status()
+
+    def baseline_diff(self) -> List[str]:
+        """What differs from the saved default (config per account, accounts, LIVE mode)."""
+        base_ = self.baseline
+        if not base_:
+            return []
+        out: List[str] = []
+        if int(base_.get("configVersion") or 0) == CONFIG_VERSION:
+            for account in ACCOUNT_IDS:
+                want = base_["configs"].get(account) or {}
+                have = asdict(self.items[account].cfg)
+                keys = sorted(k for k in want if k in have and k != "config_version" and want[k] != have[k])
+                out += [f"{account}.{k}: {have[k]} -> {want[k]}" for k in keys]
+        accounts = self._baseline_accounts()
+        if accounts != self.entry_accounts:
+            out.append(f"accounts: {','.join(self.entry_accounts)} -> {','.join(accounts)}")
+        if self.dry_run:
+            out.append("mode: PAPER -> LIVE")
+        return out
+
+    def _baseline_accounts(self) -> Tuple[AccountId, ...]:
+        wanted = set((self.baseline or {}).get("accounts") or self.entry_accounts)
+        chosen = tuple(a for a in ACCOUNT_IDS if a in wanted and (a == "master" or all(account_credentials(a))))
+        return chosen or ("master",)
+
+    def _baseline_status(self) -> Dict[str, Any]:
+        base_ = self.baseline or {}
+        return {"savedAt": base_.get("savedAt"), "accounts": base_.get("accounts"),
+                "outdated": bool(base_) and int(base_.get("configVersion") or 0) != CONFIG_VERSION,
+                "diff": self.baseline_diff(), "resetDay": self.reset_day, "lastReset": self.last_reset,
+                "resetAt": f"{DAILY_RESET_START // 60:02d}:{DAILY_RESET_START % 60:02d}"}
+
+    async def daily_reset(self, now: datetime) -> None:
+        """Once per trading day at 09:00-09:15 IST: saved default config, LIVE, ON for the default accounts.
+        Changes made after this run stay for the rest of the day."""
+        today = now.date().isoformat()
+        minute = now.hour * 60 + now.minute
+        if self.reset_day == today or not DAILY_RESET_START <= minute < DAILY_RESET_END:
+            return
+        if not session_for(now).trading_day:
+            return
+        self.reset_day = today
+        result: Dict[str, Any] = {"day": today, "time": now.strftime("%H:%M:%S"), "changes": [], "ok": True}
+        self.last_reset = result
+        self.save_settings()
+        log = self.master._log
+        if not self.baseline:
+            result.update(ok=False, error="no saved default")
+            self.save_settings()
+            with account_scope("master"):
+                log("Algo 2 09:00 reset skipped: no saved default settings.", level="warn", shared=True)
+            return
+        if self.has_position():
+            result.update(ok=False, error="Algo 2 position open")
+            self.save_settings()
+            with account_scope("master"):
+                log("Algo 2 09:00 reset skipped: an Algo 2 position is open.", level="error", shared=True)
+            return
+        changes = self.baseline_diff()
+        result["changes"] = changes
+        if changes:
+            for account, engine in self.items.items():
+                if engine.enabled:
+                    with account_scope(account):
+                        engine.disarm("daily 09:00 default reset")
+            if int(self.baseline.get("configVersion") or 0) == CONFIG_VERSION:
+                for account in ACCOUNT_IDS:
+                    want = self.baseline["configs"].get(account)
+                    if want:
+                        with account_scope(account):
+                            try:
+                                self.items[account].set_config(dict(want))
+                            except HTTPException as exc:
+                                result["warning"] = f"{account} config not restored: {exc.detail}"
+            self.sync_slots()
+            self.news.window_minutes = self.cfg.event_window_minutes
+            self.dry_run = False
+            self.entry_accounts = self._baseline_accounts()
+            self.save_settings()
+        if int(self.baseline.get("configVersion") or 0) != CONFIG_VERSION:
+            result["warning"] = "default saved by an older version: config not restored, save default again"
+        try:
+            if not all(self.items[a].enabled for a in self.entry_accounts):
+                await self.set_enabled(True)
+        except HTTPException as exc:
+            result.update(ok=False, error=f"arm failed: {exc.detail}")
+        self.save_settings()
+        msg = (f"Algo 2 09:00 default reset: LIVE, accounts {','.join(self.entry_accounts)}, "
+               f"{'ON' if result['ok'] else 'ARM FAILED - ' + str(result.get('error'))}. "
+               + (f"Restored {len(changes)} change(s): " + "; ".join(changes[:20]) if changes
+                  else "Settings already matched the default.")
+               + (f" WARNING: {result['warning']}." if result.get("warning") else ""))
+        level = "success" if result["ok"] and not result.get("warning") else (
+            "error" if not result["ok"] else "warn")
+        with account_scope("master"):
+            log(msg, level=level, notification="algo_update" if result["ok"] else "auto_arm_failed", shared=True)
 
     async def panic_exit(self) -> Dict[str, Any]:
         for account, engine in self.all_engines():
@@ -1638,6 +1768,10 @@ class Algo2Group:
 
     async def _signal_loop(self) -> None:
         while self._running:
+            try:
+                await self.daily_reset(now_ist())
+            except Exception:  # noqa: BLE001 - the default reset must never stop the signal loop
+                logger.exception("Algo 2 daily default reset failed")
             try:
                 self.cache.schedule(now_ist(), [k for k in self.cfg.indices if get_index(k)])
                 await self.tick()
@@ -2435,6 +2569,7 @@ class Algo2Group:
             "reports": list(reversed(self.reports[-30:])),
             "slStop": self.sl_hit_today(now.date().isoformat()),
             "first3": self._first3_status(today),
+            "baseline": self._baseline_status(),
             "accounts": accounts,
         }
 
