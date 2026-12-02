@@ -1540,14 +1540,14 @@ class ExpirySyncTests(unittest.IsolatedAsyncioTestCase):
         self.module = optionchain
         self.engine = optionchain.OptionChainEngine()
         self.client = MagicMock(
-            get_expiry_list=AsyncMock(return_value=["2026-10-19", "2026-10-26"]),
+            get_expiry_list=AsyncMock(return_value=["2099-10-19", "2099-10-26"]),
             get_option_chain=AsyncMock(return_value={"last_price": 23000, "oc": {}}),
         )
 
     async def test_expiry_change_invalidates_old_contract_snapshot(self):
-        self.engine._expiries["NIFTY"] = ["2026-10-19", "2026-10-26"]
-        self.engine._snapshots["NIFTY"] = self.module.ChainSnapshot("NIFTY", "2026-10-19", 23000, [])
-        self.engine.set_expiry("NIFTY", "2026-10-26")
+        self.engine._expiries["NIFTY"] = ["2099-10-19", "2099-10-26"]
+        self.engine._snapshots["NIFTY"] = self.module.ChainSnapshot("NIFTY", "2099-10-19", 23000, [])
+        self.engine.set_expiry("NIFTY", "2099-10-26")
         self.assertIsNone(self.engine.snapshot("NIFTY"))
         with self.assertRaises(ValueError):
             self.engine.set_expiry("NIFTY", "expired")
@@ -1559,17 +1559,35 @@ class ExpirySyncTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.module, "get_dhan_client", return_value=self.client):
             await self.engine._fetch_one("NIFTY")
         self.client.get_expiry_list.assert_awaited_once()
-        self.assertEqual(self.engine.snapshot("NIFTY")["expiry"], "2026-10-19")
+        self.assertEqual(self.engine.snapshot("NIFTY")["expiry"], "2099-10-19")
         self.assertNotIn("NIFTY", self.engine._expiry_override)
 
     async def test_slow_previous_expiry_response_does_not_overwrite_new_selection(self):
         async def change_while_fetching(*args):
-            self.engine.set_expiry("NIFTY", "2026-10-26")
+            self.engine.set_expiry("NIFTY", "2099-10-26")
             return {"last_price": 23000, "oc": {}}
         self.client.get_option_chain.side_effect = change_while_fetching
         with patch.object(self.module, "get_dhan_client", return_value=self.client):
             await self.engine._fetch_one("NIFTY")
         self.assertIsNone(self.engine.snapshot("NIFTY"))
+
+    async def test_past_expiry_is_dropped_and_chain_400_rereads_the_list(self):
+        from app.dhan_client import DhanAPIError
+        self.client.get_expiry_list.return_value = ["2000-01-04", "2099-10-19"]
+        with patch.object(self.module, "get_dhan_client", return_value=self.client):
+            await self.engine._fetch_one("NIFTY")
+            self.assertEqual(self.engine.snapshot("NIFTY")["expiry"], "2099-10-19")
+            # Today's list was cached while still stale: a 400 forces a re-read (at most once a minute).
+            self.engine._expiries["NIFTY"] = ["2099-10-12", "2099-10-19"]
+            self.engine._list_fetched_at["NIFTY"] -= 61
+            self.client.get_option_chain.side_effect = DhanAPIError(400, "DH-910", "bad expiry")
+            self.engine._last_fetch.clear()
+            await self.engine._fetch_one("NIFTY")
+            self.client.get_option_chain.side_effect = None
+            self.engine._last_fetch.clear()
+            await self.engine._fetch_one("NIFTY")
+        self.assertEqual(self.client.get_expiry_list.await_count, 2)
+        self.assertEqual(self.client.get_option_chain.await_args.args[1], "2099-10-19")
 
 
 class ArchiveTests(unittest.IsolatedAsyncioTestCase):

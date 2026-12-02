@@ -114,6 +114,8 @@ class OptionChainEngine:
         # never burst Dhan and trigger a 429 (free tier = 1 req / 3s / underlying).
         self._last_fetch: Dict[str, float] = {}
         self._min_gap = 3.5
+        self._list_fetched_at: Dict[str, float] = {}
+        self._list_retry_gap = 60.0   # a failing chain re-reads the expiry list at most once a minute
 
     # ---------- public read API (instant, non-blocking) ----------
     def snapshot(self, index_key: str) -> Optional[Dict[str, Any]]:
@@ -150,8 +152,10 @@ class OptionChainEngine:
         today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
         if self._expiry_day.get(key) != today:
             try:
-                self._expiries[key] = await client.get_expiry_list(inst.sec_id)
+                # Early in the day (24x7 server) Dhan can still list yesterday's expiry; never use a past one.
+                self._expiries[key] = [e for e in await client.get_expiry_list(inst.sec_id) if str(e) >= today]
                 self._expiry_day[key] = today
+                self._list_fetched_at[key] = now
                 if self._expiry_override.get(key) not in self._expiries[key]:
                     self._expiry_override.pop(key, None)
             except DhanAPIError as exc:
@@ -169,6 +173,9 @@ class OptionChainEngine:
             raw = await client.get_option_chain(inst.sec_id, expiry)
         except DhanAPIError as exc:
             self._record_error(key, exc.error_message)
+            if exc.status_code == 400 and now - self._list_fetched_at.get(key, 0.0) >= self._list_retry_gap:
+                # The expiry may have just rolled off Dhan's list: re-read it on the next fetch.
+                self._expiry_day.pop(key, None)
             return
 
         snap = _transform_chain(key, expiry, raw)
