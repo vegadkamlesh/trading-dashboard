@@ -89,7 +89,7 @@ CONDITIONS: List[Tuple[str, str]] = [
     ("vix", "India VIX stable (< 3% intraday move against)"),
 ]
 GATE_CONDITIONS = frozenset({"news", "time_window", "heavyweight_divergence", "vix"})   # always required (classic)
-CONFIG_VERSION = 10  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
+CONFIG_VERSION = 11  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v3: score >= 7, 09:45-15:00, 2R full exit, optional rules off
 #                      v4: software-only stop; Dhan mishandled Algo 2 protective SL-M orders
 #                      v5: NIFTY-only 24-feature score >= 17, VIX gate, expiry 10:45-11:45 block,
@@ -98,6 +98,9 @@ CONFIG_VERSION = 10  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v7: lean 7-condition score >= 5 (VIX inverted), paper mode once on upgrade
 #                      v8: v7 + ATM IV point, score >= 6/8, paper mode once on upgrade
 #                      v9: overlap + first-3 rule + Rs 40k virtual budget, TBS only, ATM 1 lot (2026-11-29)
+#                      v10: lots per day from the opening balance (max 3)
+#                      v11: no new entries from 14:00; exits unchanged (stop / target / 15:15)
+ENTRY_WINDOW_V11 = ("09:45-14:00", "14:00")   # (trade_windows, entry_cutoff)
 #                      v10: lots per day from the opening balance, 1 per Rs 40k, max 3 (2026-11-29)
 SCORE_MODELS = ("classic", "v5", "v7", "v8")
 FEATURE_MODELS = ("v5", "v7", "v8")   # models built on score_v5 features, gates and the 15-min candle stop
@@ -143,14 +146,14 @@ class Algo2Config(AlgoConfig):
     indices: List[str] = field(default_factory=lambda: ["NIFTY"])
     product_type: str = "INTRADAY"
     max_affordable: bool = True
-    entry_cutoff: str = "15:00"
+    entry_cutoff: str = "14:00"
     exit_time: str = "15:15"
     max_trades: int = 2
     trade_limit: bool = False         # False = no daily trade cap (max_trades ignored)
     protective_sl: bool = False
     protective_sl_mult: float = 2.0
     conditions: Dict[str, bool] = field(default_factory=_default_conditions)
-    trade_windows: str = "09:45-15:00"
+    trade_windows: str = "09:45-14:00"
     entry_buffer: Dict[str, float] = field(default_factory=lambda: {"NIFTY": 0.5, "SENSEX": 1.5})
     max_stop_loss_pct: float = 0.75
     capital_sl_cap: bool = False      # operator choice: SL = breakout candle low/high only
@@ -430,6 +433,11 @@ class Algo2Engine(AlgoEngine):
         if version < 10 and self.slot == 0:
             # One-time: lots per day from the opening balance, 1 lot per Rs 40k, max 3 (owner request 2026-11-29).
             self.cfg.max_day_lots = 3
+            self.cfg.config_version = CONFIG_VERSION
+            self._persist()
+        if version < 11 and self.slot == 0:
+            # One-time: no new entries from 14:00 (owner request 2026-12-04, 12-day backtest); exits unchanged.
+            self.cfg.trade_windows, self.cfg.entry_cutoff = ENTRY_WINDOW_V11
             self.cfg.config_version = CONFIG_VERSION
             self._persist()
 
@@ -1411,7 +1419,23 @@ class Algo2Group:
                 data = json.load(fh)
         except (OSError, ValueError):
             return None
-        return data if isinstance(data, dict) and isinstance(data.get("configs"), dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("configs"), dict):
+            return None
+        if int(data.get("configVersion") or 0) == 10:
+            # The saved 09:00 default moves to the v11 entry window too; everything else is kept.
+            for cfg in data["configs"].values():
+                if isinstance(cfg, dict):
+                    cfg["trade_windows"], cfg["entry_cutoff"] = ENTRY_WINDOW_V11
+                    cfg["config_version"] = CONFIG_VERSION
+            data["configVersion"] = CONFIG_VERSION
+            try:
+                tmp = self.baseline_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=2)
+                os.replace(tmp, self.baseline_path)
+            except OSError:
+                pass
+        return data
 
     def save_baseline(self, reason: str = "operator") -> Dict[str, Any]:
         """Current config (per account) + selected accounts become the default restored at 09:00 IST."""

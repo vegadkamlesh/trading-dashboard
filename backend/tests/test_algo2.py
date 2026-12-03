@@ -432,7 +432,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                   {"key": "oi_unwinding", "gate": False, "enabled": True, "pass": True}]
         self.group.metrics["NIFTY"] = {"spot": 25000.0, "triggerUp": 25010.0, "triggerDown": 24990.0,
                                        "checks": {"CALL": checks, "PUT": checks}}
-        self.assertIn("CALL blocked: outside entry time (09:45-15:00)", self.group._index_line("NIFTY"))
+        self.assertIn("CALL blocked: outside entry time (09:45-14:00)", self.group._index_line("NIFTY"))
         status = self.group._status_telegram()
         self.assertIn("\nCE buy above 25,010.0 | PE buy below 24,990.0\n", status)
         self.assertNotIn("Inside a trade window", status)
@@ -668,7 +668,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((cfg.score_model, cfg.indices, cfg.sl_candle_minutes, cfg.expiry_block),
                          ("v8", ["NIFTY"], 15, "10:45-11:45"))
         self.assertTrue(cfg.first_touch_only and cfg.atm_fallback and cfg.max_affordable)
-        self.assertEqual((cfg.trade_windows, cfg.entry_cutoff, cfg.exit_time), ("09:45-15:00", "15:00", "15:15"))
+        self.assertEqual((cfg.trade_windows, cfg.entry_cutoff, cfg.exit_time), ("09:45-14:00", "14:00", "15:15"))
         self.assertFalse(any((cfg.data_sl, cfg.stop_after_sl, cfg.trade_limit, cfg.oi_wall_target,
                               cfg.partial_booking, cfg.max_hold_minutes, cfg.protective_sl)))
         today = algo_module.now_ist().date().isoformat()
@@ -703,7 +703,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.oi_velocity_spike, cfg.vwap_band_sd, cfg.min_score, cfg.trade_windows,
-                          cfg.max_hold_minutes, cfg.config_version), (10.0, 1.0, 6, "09:45-15:00", 0, engine_module.CONFIG_VERSION))
+                          cfg.max_hold_minutes, cfg.config_version), (10.0, 1.0, 6, "09:45-14:00", 0, engine_module.CONFIG_VERSION))
         self.assertFalse(any((cfg.data_sl, cfg.stop_after_sl, cfg.partial_booking, cfg.trade_limit,
                               cfg.protective_sl)))
         persist.assert_called()
@@ -1288,6 +1288,27 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                           cfg.tbs_gate, cfg.depth200_gate, cfg.max_hold_minutes, cfg.trade_limit,
                           cfg.max_day_lots, cfg.config_version),
                          (True, True, 40000.0, 1, "atm", True, False, 0, False, 3, engine_module.CONFIG_VERSION))
+
+    async def test_v10_config_and_saved_default_move_to_1400_entry_cutoff(self):
+        saved = {**engine_module.asdict(self.engine.cfg), "config_version": 10, "trade_windows": "09:45-15:00",
+                 "entry_cutoff": "15:00", "min_score": 4, "max_day_lots": 2}
+        with patch.object(self.engine._store, "load_state", return_value={"config": saved}), \
+                patch.object(self.engine, "_persist"):
+            self.engine._restore()
+        cfg = self.engine.cfg
+        self.assertEqual((cfg.trade_windows, cfg.entry_cutoff, cfg.exit_time, cfg.min_score, cfg.max_day_lots),
+                         ("09:45-14:00", "14:00", "15:15", 4, 2))
+        self.assertFalse(self.group.in_window(14 * 60))
+        self.assertTrue(self.group.in_window(13 * 60 + 59))
+        old = {**saved, "config_version": 10}
+        with open(os.path.join(self.tmp.name, "baseline.json"), "w", encoding="utf-8") as fh:
+            json.dump({"configVersion": 10, "accounts": ["master"], "configs": {"master": old}}, fh)
+        base_ = Algo2Group(self.tmp.name).baseline
+        want = base_["configs"]["master"]
+        self.assertEqual((base_["configVersion"], want["trade_windows"], want["entry_cutoff"], want["min_score"]),
+                         (engine_module.CONFIG_VERSION, "09:45-14:00", "14:00", 4))
+        with open(os.path.join(self.tmp.name, "baseline.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["configVersion"], engine_module.CONFIG_VERSION)
 
     async def test_day_plan_sets_lots_from_opening_balance_for_the_whole_day(self):
         g, eng = self.group, self.engine

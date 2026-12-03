@@ -435,7 +435,8 @@ reconcile and exit code; only the signal, levels and exits below differ.
 
 ### Algo 2: entry
 
-1. Only inside the trade window **09:45–15:00** (`trade_windows`), no entry at/after 15:00,
+1. Only inside the trade window **09:45–14:00** (`trade_windows`), no entry at/after 14:00
+   (config v11; was 15:00), exit still at stop / target / 15:15,
    no entry during a news freeze (event ±15 min).
 2. CALL when spot breaks the last closed 5-min candle **high + buffer** (NIFTY 0.5 /
    SENSEX 1.5 pts); PUT when it breaks **low − buffer**. Each candle/side is tried once.
@@ -540,6 +541,10 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     the budget becomes lots × ₹40k. Saved in `group.json` (`dayPlan`); an unreadable balance
     means 1 lot and a retry every minute. The plan and the day's rules go to Telegram
     ("🌅 Algo 2 day plan"). 0 = off (then `fixed_lots` applies).
+  - **No new entries from 14:00** (config v11, 4-Dec-2026): `trade_windows` 09:45–14:00 and
+    `entry_cutoff` 14:00. Trades opened before 14:00 still exit only on stop, target or 15:15.
+    The saved 09:00 default (`baseline.json`) is moved to the same window once on upgrade.
+    Backtest 16-Nov–3-Dec (12 days): +₹74,224 vs +₹60,223, worst day −₹9,715 vs −₹13,819.
 - With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute
   as that exit** (exit 12:36:29 → next entry from 12:37:00; a touch in the exit minute is spent).
