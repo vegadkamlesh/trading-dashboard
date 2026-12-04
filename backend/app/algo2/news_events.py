@@ -183,6 +183,23 @@ class NewsEventFetcher:
                 return True, ev["name"]
         return False, None
 
+    def day_brief(self, day: date) -> str:
+        """Morning Telegram text: today's events and their freeze windows, or that there is no news."""
+        events = [e for e in self.events() if e["date"] == day.isoformat()]
+        head = f"📰 News {day.strftime('%d-%b %a')}"
+        if not events:
+            return f"{head}: Today no news - no freeze, Algo 2 trades as normal."
+        window = timedelta(minutes=self.window_minutes)
+        lines = [f"{head}: {len(events)} event(s)"]
+        for ev in events:
+            if ev["time"]:
+                at = datetime.fromisoformat(f"{ev['date']}T{ev['time']}")
+                lines.append(f"• {ev['time']} {ev['name']} -> freeze {at - window:%H:%M}-{at + window:%H:%M}, "
+                             "no new entries (exits run as normal)")
+            else:
+                lines.append(f"• {ev['name']} (no time: {'frozen all day' if self.block_untimed else 'info only'})")
+        return "\n".join(lines)
+
     def status(self, now: datetime) -> Dict[str, Any]:
         active, name = self.is_news_freeze_active(now)
         today = now.date().isoformat()

@@ -437,7 +437,10 @@ reconcile and exit code; only the signal, levels and exits below differ.
 
 1. Only inside the trade window **09:45–14:00** (`trade_windows`), no entry at/after 14:00
    (config v11; was 15:00), exit still at stop / target / 15:15,
-   no entry during a news freeze (event ±15 min).
+   no entry during a news freeze (event ±15 min). The news freeze is a gate for every score model,
+   including v5/v7/v8 (before 2026-12-05 the feature models skipped it). Open positions still exit as normal.
+   Every trading day at 09:00–09:15 IST Telegram gets today's events with their freeze windows, or
+   "Today no news". Events come from the Algo 2 page calendar (`events_calendar.json`).
 2. CALL when spot breaks the last closed 5-min candle **high + buffer** (NIFTY 0.5 /
    SENSEX 1.5 pts); PUT when it breaks **low − buffer**. Each candle/side is tried once.
 3. **Gates + score** (PUT rules mirror CALL): all 🔒 gates must pass, and at least

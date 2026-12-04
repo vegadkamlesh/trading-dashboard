@@ -1158,6 +1158,7 @@ class Algo2Group:
         self.day_plan: Optional[Dict[str, Any]] = None  # today's opening balance -> lots per account (max_day_lots)
         self._plan_retry_at = 0.0
         self.reset_day: Optional[str] = None            # last day the 09:00 default reset ran
+        self.news_brief_day: Optional[str] = None       # last day the 09:00 news Telegram was sent
         self.last_reset: Optional[Dict[str, Any]] = None
         self.baseline_path = os.path.join(directory, "baseline.json")
         self.baseline: Optional[Dict[str, Any]] = self._load_baseline()
@@ -1218,6 +1219,7 @@ class Algo2Group:
         plan = data.get("dayPlan")
         self.day_plan = plan if isinstance(plan, dict) and plan.get("day") else None
         self.reset_day = data.get("resetDay")
+        self.news_brief_day = data.get("newsBriefDay")
         reset = data.get("lastReset")
         self.last_reset = reset if isinstance(reset, dict) else None
 
@@ -1227,6 +1229,7 @@ class Algo2Group:
             json.dump({"dryRun": self.dry_run, "enabled": self.enabled, "accounts": list(self.entry_accounts),
                        "signalDay": self.signal_day, "signalCount": self.signal_count, "first3": self.first3,
                        "dayPlan": self.day_plan, "resetDay": self.reset_day, "lastReset": self.last_reset,
+                       "newsBriefDay": self.news_brief_day,
                        "savedDay": base.now_ist().date().isoformat(), "configVersion": CONFIG_VERSION}, fh, indent=2)
         os.replace(tmp, self.settings_path)
 
@@ -1548,6 +1551,19 @@ class Algo2Group:
         with account_scope("master"):
             log(msg, level=level, notification="algo_update" if result["ok"] else "auto_arm_failed", shared=True)
 
+    def news_brief(self, now: datetime) -> None:
+        """Once per trading day at 09:00-09:15 IST: Telegram today's news events + freeze windows, or no news."""
+        today = now.date().isoformat()
+        minute = now.hour * 60 + now.minute
+        if self.news_brief_day == today or not DAILY_RESET_START <= minute < DAILY_RESET_END:
+            return
+        if not session_for(now).trading_day:
+            return
+        self.news_brief_day = today
+        self.save_settings()
+        with account_scope("master"):
+            self.master._log(self.news.day_brief(now.date()), level="info", shared=True)
+
     async def panic_exit(self) -> Dict[str, Any]:
         for account, engine in self.all_engines():
             if engine._position is not None:
@@ -1575,7 +1591,7 @@ class Algo2Group:
             return "sl_stop"
         if self.trades_done(now.date().isoformat()):
             return "trades_done"
-        if self.cfg.score_model not in FEATURE_MODELS and self.news.is_news_freeze_active(now)[0]:
+        if self.news.is_news_freeze_active(now)[0]:
             return "news_freeze"
         if not self.in_window(minute) or minute >= self.master._cutoff_min(now):
             return "waiting_window"
@@ -1796,6 +1812,10 @@ class Algo2Group:
                 await self.daily_reset(now_ist())
             except Exception:  # noqa: BLE001 - the default reset must never stop the signal loop
                 logger.exception("Algo 2 daily default reset failed")
+            try:
+                self.news_brief(now_ist())
+            except Exception:  # noqa: BLE001 - the news message must never stop the signal loop
+                logger.exception("Algo 2 news brief failed")
             try:
                 self.cache.schedule(now_ist(), [k for k in self.cfg.indices if get_index(k)])
                 await self.tick()
@@ -2117,6 +2137,7 @@ class Algo2Group:
         stop = v5.last_closed_candle(spot_candles, now, int(cfg.sl_candle_minutes)) if spot_candles else None
         blocked = self.expiry_blocked(expiry, now)
         eve = self.is_expiry_eve(expiry, now.date())
+        freeze, freeze_name = self.news.is_news_freeze_active(now)
         tbs = self.micro.tbs(key)
         depth200 = self.micro.depth200_imbalance(key)
         oi_before = self.data.strike_oi_ago(key, VELOCITY_WINDOW)
@@ -2150,6 +2171,7 @@ class Algo2Group:
                 return {"key": name, "label": labels[name], "gate": True, "enabled": True, "pass": bool(ok),
                         "value": value}
             side_checks = [
+                gate("news", not freeze, freeze_name or "clear"),
                 gate("time_window", in_window, cfg.trade_windows),
                 gate("vix", vix_move is not None and (vix_move < cfg.vix_spike_pct if side == "CALL"
                                                       else vix_move > -cfg.vix_spike_pct), fmt(vix_move, 2, "%")),

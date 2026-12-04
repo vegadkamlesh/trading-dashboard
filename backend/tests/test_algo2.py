@@ -917,6 +917,38 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("expiry_eve", m["score"]["CALL"]["gatesFailed"])
         self.assertIn("expiry_eve", Algo2Group.entry_blockers(m, "CALL", 0))
 
+    async def test_news_freeze_blocks_feature_model_entries(self):
+        g = self.group
+        self.assertEqual(g.cfg.score_model, "v8")
+        g.news.add({"date": "2026-11-16", "time": "10:00", "name": "RBI policy"})
+        with patch.object(g.data, "spot", return_value=23500.0), \
+                patch.object(g.data, "chain_rows", return_value=CHAIN), \
+                patch.object(g.data, "futures_price", return_value=None):
+            frozen = g.compute_metrics("NIFTY", datetime(2026, 11, 16, 10, 0, 5, tzinfo=algo_module.IST))
+            clear = g.compute_metrics("NIFTY", datetime(2026, 11, 16, 10, 16, 0, tzinfo=algo_module.IST))
+        for side in ("CALL", "PUT"):
+            self.assertIn("news", Algo2Group.entry_blockers(frozen, side, 0))
+            self.assertNotIn("news", clear["score"][side]["gatesFailed"])
+        with patch.object(engine_module, "now_ist",
+                          return_value=datetime(2026, 11, 16, 9, 50, tzinfo=algo_module.IST)):
+            self.assertEqual(g.flat_phase(), "news_freeze")
+
+    async def test_0900_news_telegram_once_per_trading_day(self):
+        g = self.group
+        with patch.object(g.master, "_log") as log:
+            for when in (datetime(2026, 12, 2, 8, 59, tzinfo=IST), datetime(2026, 12, 5, 9, 1, tzinfo=IST)):
+                g.news_brief(when)   # before 09:00 / Saturday: nothing
+            log.assert_not_called()
+            g.news_brief(datetime(2026, 12, 2, 9, 0, 5, tzinfo=IST))
+            g.news_brief(datetime(2026, 12, 2, 9, 3, tzinfo=IST))
+            log.assert_called_once()
+            self.assertIn("Today no news", log.call_args.args[0])
+            self.assertTrue(log.call_args.kwargs["shared"])
+            g.news.add({"date": "2026-12-03", "time": "10:00", "name": "RBI policy"})
+            g.news_brief(datetime(2026, 12, 3, 9, 0, tzinfo=IST))
+        self.assertIn("10:00 RBI policy -> freeze 09:45-10:15", log.call_args.args[0])
+        self.assertEqual(Algo2Group(self.tmp.name).news_brief_day, "2026-12-03")
+
     async def test_tbs_gate_follows_futures_book(self):
         from app.algo2.microstructure import FULL
         g = self.group

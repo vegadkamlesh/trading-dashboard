@@ -40,7 +40,7 @@ NEG: Tuple[str, ...] = (
     "f22_inr_strong",
 )
 FEATURES: Tuple[str, ...] = POS + NEG
-GATES: Tuple[str, ...] = ("time_window", "vix", "expiry_block", "expiry_eve", "fut_book", "fut_depth200")
+GATES: Tuple[str, ...] = ("news", "time_window", "vix", "expiry_block", "expiry_eve", "fut_book", "fut_depth200")
 
 # v7 (2026-11-22, 2-year per-condition study): only the 7 conditions with a steady edge; same feature
 # inputs as v5 but VIX is inverted (a point when the VIX open is NOT below its 20-day median).
@@ -55,6 +55,7 @@ MODELS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "v5": (POS, NEG), "v7": (V7_POS, V7_NEG), "v8": (V8_POS, V7_NEG)}
 
 LABELS: Dict[str, str] = {
+    "news": "No news/event freeze (+/-15 min)",
     "time_window": "Inside a trade window",
     "vix": "India VIX stable (< 3% intraday move against)",
     "expiry_block": "Not expiry day 10:45-11:45",
