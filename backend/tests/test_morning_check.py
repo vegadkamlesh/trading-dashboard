@@ -39,9 +39,9 @@ class MorningCheckTests(unittest.TestCase):
                 asyncio.run(self.check.tick(at(day, hm)))
         return checks.await_count, sent
 
-    def test_checks_at_0835_and_reports_once_at_0850_only(self):
+    def test_checks_at_0830_and_reports_once_at_0850_only(self):
         ok = [("Dhan API master", True, "profile ok"), ("Yahoo Finance", True, "HTTP 200")]
-        runs, sent = self.run_ticks("2027-01-05", ["08:20", "08:35", "08:40", "08:50", "08:51", "09:20"], ok)
+        runs, sent = self.run_ticks("2027-01-05", ["08:29", "08:30", "08:40", "08:50", "08:51", "09:20"], ok)
         self.assertEqual(runs, 1)
         self.assertEqual(len(sent), 1)
         self.assertIn("✅ All OK: 2 services/URLs reachable", sent[0])

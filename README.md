@@ -442,7 +442,7 @@ reconcile and exit code; only the signal, levels and exits below differ.
    Today's events with their freeze windows (or "Today no news in market hours") are in the 08:50
    morning-check Telegram report. Events come from the Algo 2 page calendar (`events_calendar.json`,
    seeded with RBI/Budget dates), the NSE event calendar and ForexFactory high-impact USD releases
-   (`ff_calendar.json`, refreshed 08:35). Events whose ±15 min window is outside 09:15–15:30 are info only.
+   (`ff_calendar.json`, refreshed 08:30). Events whose ±15 min window is outside 09:15–15:30 are info only.
    ForexFactory lists no INR events, so RBI/Budget/CPI times must stay in the calendar.
 2. CALL when spot breaks the last closed 5-min candle **high + buffer** (NIFTY 0.5 /
    SENSEX 1.5 pts); PUT when it breaks **low − buffer**. Each candle/side is tried once.
@@ -858,7 +858,7 @@ Shutdown drains only a bounded portion of the backlog and logs discarded events.
 Telegram: trades/orders, algo errors, a failed 09:00 arm (after retrying every minute until 09:14),
 and two daily reports:
 
-* **08:50 IST morning check** (`app/morning_check.py`, every day). At 08:35 it fetches the news
+* **08:50 IST morning check** (`app/morning_check.py`, every day). At 08:30 (as soon as the backend is up after the 08:30 EC2 start) it fetches the news
   in the background (NSE event calendar, ForexFactory high-impact USD calendar, RSS headlines) and
   tests every outside service: Dhan `/v2/profile` per account, the four Dhan WebSocket hosts, the
   Dhan scrip master, NSE archives, Yahoo Finance, ForexFactory, the RSS feeds and the S3 archive.

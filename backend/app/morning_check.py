@@ -1,12 +1,13 @@
-"""Daily 08:35 background checks and ONE 08:50 Telegram report (the channel is errors-only otherwise).
+"""Daily 08:30 background checks and ONE 08:50 Telegram report (the channel is errors-only otherwise).
 
-08:35  news fetch (NSE event calendar, ForexFactory high-impact USD/INR, RSS headlines) and a
+08:30  news fetch (NSE event calendar, ForexFactory high-impact USD/INR, RSS headlines) and a
        reachability test of every outside service the app depends on (Dhan REST + WebSockets, NSE,
        Yahoo, ForexFactory, RSS, S3 archive).
 08:50  one message: services (all OK or which failed), Dhan token validity, today's news + freeze
        windows, and whether today is a trading day. Runs every day (weekends/holidays say "no trading").
 
-A server started after 08:35 runs the checks at once; the report is sent until 09:15 at the latest.
+EC2 boots at 08:30, so the checks run as soon as the backend is up. A server started later runs them
+at once; the report is sent until 09:15 at the latest.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from .market_calendar import is_trading_day
 logger = logging.getLogger("dhan.morning")
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CHECK_AT, REPORT_AT, REPORT_UNTIL = 8 * 60 + 35, 8 * 60 + 50, 9 * 60 + 15
+CHECK_AT, REPORT_AT, REPORT_UNTIL = 8 * 60 + 30, 8 * 60 + 50, 9 * 60 + 15
 LOOP_SECONDS = 20
 PROBE_TIMEOUT = 10.0
 STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "morning_check.json"

@@ -179,7 +179,8 @@ Trading hours and strategy rules are unchanged; always-on does not mean 24-hour 
 The backend trades only Monday–Friday NSE trading days (holidays in `market_calendar.py`).
 Token refresh runs daily at 18:00 IST and the weekday 15:55 cost report is unchanged.
 
-Daily timeline (IST): 06:00 EC2 stop → 08:30 EC2 start → 08:35 news fetch + URL tests
+Daily timeline (IST): 06:00 EC2 stop → 08:30 EC2 start + news fetch + URL tests (as soon as
+the backend is up)
 → 08:50 one Telegram morning report → 09:00 Algo 2 default reset + arm (retry every
 minute until 09:14) → trading → 15:35 EOD summary → 18:00 token refresh → 18:05 apply.
 

@@ -9,7 +9,7 @@ Sources
   stocks), refreshed once a day. NSE publishes the DATE only, so these entries
   are informational unless ``block_untimed`` is switched on.
 * ForexFactory weekly calendar: high-impact USD (and INR, if listed) releases with
-  exact times, fetched by the 08:35 morning check and cached in ``ff_calendar.json``.
+  exact times, fetched by the 08:30 morning check and cached in ``ff_calendar.json``.
   Most land after the Indian close (info only); one inside market hours freezes entries.
 
 There is no reliable free public API for Indian macro events with exact times,
