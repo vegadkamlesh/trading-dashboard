@@ -976,6 +976,7 @@ AUTOMATION_INFRA_CHANGES = {
     "WeekdayCostReport", "TokenRefreshLogGroup", "TokenRefreshRole", "TokenRefreshFunction",
     "TokenRefreshAsyncConfig", "TokenRefreshSchedulerRole", "WeekdayTokenRefresh", "TokenRefreshFailureAlarm",
     "WeekdayStop", "MonitorAsyncConfig", "TokenApplySchedulerRole", "DailyTokenApply", "MonitorFailureAlarm",
+    "DailyMorningStop", "DailyMorningStart",
 }
 
 
@@ -1040,8 +1041,9 @@ def update_automation_infra(
                 if scheduler.get_schedule(Name=f"{stack}-{suffix}")["State"] != state:
                     raise RuntimeError(f"The {suffix} schedule did not adopt the runtime mode")
             daily_state = "ENABLED" if runtime_mode == "always-on" and values["AutomationEnabled"] == "true" else "DISABLED"
-            if scheduler.get_schedule(Name=f"{stack}-daily-token-apply")["State"] != daily_state:
-                raise RuntimeError("The daily token-apply schedule did not adopt the runtime mode")
+            for suffix in ("daily-token-apply", "daily-morning-stop", "daily-morning-start"):
+                if scheduler.get_schedule(Name=f"{stack}-{suffix}")["State"] != daily_state:
+                    raise RuntimeError(f"The {suffix} schedule did not adopt the runtime mode")
             config = session.client("lambda").get_function_configuration(FunctionName=f"{stack}-monitor")
             if config["Environment"]["Variables"].get("RUNTIME_MODE") != runtime_mode:
                 raise RuntimeError("Health monitoring did not adopt the runtime mode")
@@ -1900,7 +1902,7 @@ def update_env_file(path: Path, updates: dict[str, str]) -> None:
 
 
 def set_dhan_totp(profile: str, stack: str) -> None:
-    """Store Dhan PIN + TOTP secrets (typed privately, never echoed) for the 07:00 refresh."""
+    """Store Dhan PIN + TOTP secrets (typed privately, never echoed) for the 18:00 refresh."""
     import getpass
 
     from token_refresh import ACCOUNTS, totp
@@ -2052,7 +2054,7 @@ def main() -> None:
     archive = subparsers.add_parser("enable-log-archive")
     archive.add_argument("--approved-log-archive", action="store_true")
     archive.add_argument("--preview", action="store_true", help="Review the AWS change set without applying it")
-    subparsers.add_parser("set-dhan-totp", help="Privately store Dhan PIN/TOTP for the daily 07:00 token refresh")
+    subparsers.add_parser("set-dhan-totp", help="Privately store Dhan PIN/TOTP for the daily 18:00 token refresh")
     refresh = subparsers.add_parser("refresh-dhan-token", help="Generate fresh Dhan tokens now")
     refresh.add_argument("--restart-server", action="store_true", help="Apply to a running server (restarts the app)")
     args = parser.parse_args()

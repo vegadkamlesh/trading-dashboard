@@ -90,6 +90,11 @@ class CloudHelpersTest(unittest.TestCase):
                 self.assertEqual(monitor.expected_state(now), "running")
                 self.assertTrue(monitor.availability(ec2, None, "i-example", now))
             self.assertEqual(health.call_count, len(cases))
+            # Daily fresh boot: EC2 is off 06:00-08:30 IST, with grace around both edges.
+            for hour, minute, state in ((5, 54, "running"), (5, 55, "grace"), (6, 9, "grace"), (6, 10, "stopped"),
+                                        (8, 29, "stopped"), (8, 30, "grace"), (8, 44, "grace"), (8, 45, "running")):
+                with self.subTest(hour=hour, minute=minute):
+                    self.assertEqual(monitor.expected_state(datetime(2026, 12, 5, hour, minute, tzinfo=tz)), state)
             ec2.describe_instances.return_value["Reservations"][0]["Instances"][0]["State"]["Name"] = "stopped"
             self.assertFalse(monitor.availability(ec2, None, "i-example", cases[0]))
         with patch.dict("os.environ", {"RUNTIME_MODE": "invalid"}), self.assertRaises(ValueError):
@@ -99,17 +104,17 @@ class CloudHelpersTest(unittest.TestCase):
         ssm = Mock()
         tz = ZoneInfo("Asia/Kolkata")
         with patch.dict("os.environ", {"RUNTIME_MODE": "always-on"}):
-            for hour, minute in ((7, 4), (7, 10), (10, 0)):
+            for hour, minute in ((7, 5), (18, 4), (19, 45), (10, 0)):
                 with self.subTest(hour=hour, minute=minute), self.assertRaises(RuntimeError):
                     monitor.apply_daily_tokens(ssm, "i-example", datetime(2026, 12, 2, hour, minute, tzinfo=tz))
         with patch.dict("os.environ", {"RUNTIME_MODE": "scheduled"}), self.assertRaises(RuntimeError):
-            monitor.apply_daily_tokens(ssm, "i-example", datetime(2026, 12, 2, 7, 5, tzinfo=tz))
+            monitor.apply_daily_tokens(ssm, "i-example", datetime(2026, 12, 2, 18, 5, tzinfo=tz))
         ssm.send_command.assert_not_called()
 
     def test_daily_tokens_wait_for_command_and_surface_failure(self):
         ssm = Mock()
         ssm.send_command.return_value = {"Command": {"CommandId": "command"}}
-        now = datetime(2026, 12, 5, 7, 5, tzinfo=ZoneInfo("Asia/Kolkata"))
+        now = datetime(2026, 12, 5, 18, 5, tzinfo=ZoneInfo("Asia/Kolkata"))
         with patch.dict("os.environ", {"RUNTIME_MODE": "always-on"}):
             monitor.apply_daily_tokens(ssm, "i-example", now)
             ssm.get_waiter.return_value.wait.assert_called_once_with(
@@ -1058,6 +1063,47 @@ class CloudHelpersTest(unittest.TestCase):
                     patch.object(token_refresh, "notify"):
                 self.assertEqual(token_refresh.handler({}, None), {"ok": True, "accounts": ["master"]})
                 refresh.assert_called_once()
+
+    def test_scheduled_retries_refresh_only_stale_tokens_and_alert_only_on_failure(self):
+        tz = ZoneInfo("Asia/Kolkata")
+
+        def jwt(hours_left):
+            body = json.dumps({"exp": int(datetime(2026, 12, 5, 18, tzinfo=tz).timestamp() + hours_left * 3600)})
+            return "h." + base64.urlsafe_b64encode(body.encode()).decode().rstrip("=") + ".s"
+        config = {"master": {"client_id": "11", "pin": "1", "totp_secret": "A"},
+                  "child": {"client_id": "22", "pin": "2", "totp_secret": "B"}}
+        start = datetime(2026, 12, 5, 18, tzinfo=tz).timestamp()
+        self.assertEqual(token_refresh.stale_accounts(
+            config, {"DHAN_ACCESS_TOKEN": jwt(23.9), "DHAN_CHILD_ACCESS_TOKEN": jwt(0.1)}, start), ["child"])
+        env = {"DHAN_PARAMETER": "/s/dhan", "TOTP_PARAMETER": "/s/dhan-totp", "TELEGRAM_PARAMETER": "/s/telegram"}
+        fake_now = Mock(wraps=datetime)
+        fresh_child = {"DHAN_CHILD_ACCESS_TOKEN": jwt(23.9)}
+        for minute, current, results, raises, notified in (
+            (0, {"DHAN_ACCESS_TOKEN": jwt(23.9), "DHAN_CHILD_ACCESS_TOKEN": jwt(23.9)}, None, False, False),
+            (0, {"DHAN_ACCESS_TOKEN": jwt(0.1), **fresh_child}, {"master": "OK"}, False, False),
+            (0, {"DHAN_ACCESS_TOKEN": jwt(0.1), **fresh_child}, {"master": "FAILED (HTTP 500)"}, False, True),
+            (60, {"DHAN_ACCESS_TOKEN": jwt(-1), **fresh_child}, {"master": "OK"}, False, True),
+            (90, {"DHAN_ACCESS_TOKEN": jwt(-1.5), **fresh_child}, {"master": "FAILED (HTTP 500)"}, True, True),
+        ):
+            fake_now.now.return_value = datetime(2026, 12, 5, 18 + minute // 60, minute % 60, tzinfo=tz)
+            ssm = Mock()
+            ssm.get_parameter.side_effect = lambda Name, WithDecryption, c=current: {"Parameter": {"Value": json.dumps(
+                config if Name.endswith("totp") else c)}}
+            with self.subTest(minute=minute, results=results), patch.dict("os.environ", env), \
+                    patch.object(token_refresh, "datetime", fake_now), \
+                    patch.object(token_refresh.time, "time", return_value=start + minute * 60), \
+                    patch.object(token_refresh.boto3, "client", return_value=ssm), \
+                    patch.object(token_refresh, "refresh", return_value=(current, results or {})) as refresh, \
+                    patch.object(token_refresh, "notify") as notify:
+                if raises:
+                    with self.assertRaises(RuntimeError):
+                        token_refresh.handler({"scheduled": True}, None)
+                else:
+                    token_refresh.handler({"scheduled": True}, None)
+                self.assertEqual(refresh.called, results is not None)
+                if results is not None:
+                    self.assertEqual(refresh.call_args.kwargs["accounts"], ["master"])
+                self.assertEqual(notify.called, notified)
 
     def test_boot_sync_replaces_only_dhan_keys(self):
         text = "APP_FAST_ORDERS=true\nDHAN_ACCESS_TOKEN=old\nTELEGRAM_CHAT_ID=-1\n"

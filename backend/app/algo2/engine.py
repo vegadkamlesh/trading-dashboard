@@ -105,6 +105,8 @@ ENTRY_WINDOW_V11 = ("09:45-14:00", "14:00")   # (trade_windows, entry_cutoff)
 SCORE_MODELS = ("classic", "v5", "v7", "v8")
 FEATURE_MODELS = ("v5", "v7", "v8")   # models built on score_v5 features, gates and the 15-min candle stop
 DAILY_RESET_START, DAILY_RESET_END = 9 * 60, 9 * 60 + 15   # 09:00-09:15 IST: restore the saved default
+ARM_RETRY_SECONDS, ARM_RETRY_LAST = 60, 9 * 60 + 14           # failed 09:00 arm: retry each minute to 09:14
+EOD_START, EOD_END = 15 * 60 + 35, 16 * 60 + 30               # daily Algo 2 P/L summary on Telegram
 MAX_SLOTS = 10        # open positions per account when allow_overlap is on (one engine per position)
 FIRST3_TRADES = 3     # trades that are always taken and decide the rest of the day (first3_rule)
 OPPOSITE = {"CALL": "PUT", "PUT": "CALL"}
@@ -1158,7 +1160,8 @@ class Algo2Group:
         self.day_plan: Optional[Dict[str, Any]] = None  # today's opening balance -> lots per account (max_day_lots)
         self._plan_retry_at = 0.0
         self.reset_day: Optional[str] = None            # last day the 09:00 default reset ran
-        self.news_brief_day: Optional[str] = None       # last day the 09:00 news Telegram was sent
+        self.eod_day: Optional[str] = None              # last day the 15:35 EOD summary was sent
+        self._arm_retry: Optional[Dict[str, Any]] = None  # 09:00 arm failed: retry every minute until 09:14
         self.last_reset: Optional[Dict[str, Any]] = None
         self.baseline_path = os.path.join(directory, "baseline.json")
         self.baseline: Optional[Dict[str, Any]] = self._load_baseline()
@@ -1219,7 +1222,7 @@ class Algo2Group:
         plan = data.get("dayPlan")
         self.day_plan = plan if isinstance(plan, dict) and plan.get("day") else None
         self.reset_day = data.get("resetDay")
-        self.news_brief_day = data.get("newsBriefDay")
+        self.eod_day = data.get("eodDay")
         reset = data.get("lastReset")
         self.last_reset = reset if isinstance(reset, dict) else None
 
@@ -1229,7 +1232,7 @@ class Algo2Group:
             json.dump({"dryRun": self.dry_run, "enabled": self.enabled, "accounts": list(self.entry_accounts),
                        "signalDay": self.signal_day, "signalCount": self.signal_count, "first3": self.first3,
                        "dayPlan": self.day_plan, "resetDay": self.reset_day, "lastReset": self.last_reset,
-                       "newsBriefDay": self.news_brief_day,
+                       "eodDay": self.eod_day,
                        "savedDay": base.now_ist().date().isoformat(), "configVersion": CONFIG_VERSION}, fh, indent=2)
         os.replace(tmp, self.settings_path)
 
@@ -1313,6 +1316,12 @@ class Algo2Group:
         if self.saved_enabled and not on:
             msg += " | ARM FAILED: Algo 2 will NOT trade, check the Algo 2 tab"
         event = "auto_armed" if on else ("auto_arm_failed" if self.saved_enabled else "algo_disarmed")
+        now = now_ist()
+        sess = session_for(now)
+        # Scheduled restarts (18:05, 08:30 boot) are routine: journal only. Outside market hours Dhan also
+        # refuses the static-IP check, so the 09:00 reset arms (with retries) and alerts only on failure.
+        if not (sess.trading_day and DAILY_RESET_START <= now.hour * 60 + now.minute < sess.close_min):
+            event = "none"
         with account_scope("master"):
             self.master._log(msg, level="success" if on else ("error" if self.saved_enabled else "warn"),
                              notification=event, shared=True)
@@ -1373,6 +1382,7 @@ class Algo2Group:
                     self.sync_slots()
                     raise HTTPException(409, f"{account}: arm refused - {error.get('reason') or 'see journal'}")
         else:
+            self._arm_retry = None
             for account, engine in self.items.items():
                 if engine.enabled:
                     with account_scope(account):
@@ -1540,29 +1550,86 @@ class Algo2Group:
                 await self.set_enabled(True)
         except HTTPException as exc:
             result.update(ok=False, error=f"arm failed: {exc.detail}")
+            if minute < ARM_RETRY_LAST:
+                self._arm_retry = {"day": today, "attempt": 1, "at": time.monotonic() + ARM_RETRY_SECONDS}
+                result["retrying"] = True
         self.save_settings()
         msg = (f"Algo 2 09:00 default reset: LIVE, accounts {','.join(self.entry_accounts)}, "
                f"{'ON' if result['ok'] else 'ARM FAILED - ' + str(result.get('error'))}. "
                + (f"Restored {len(changes)} change(s): " + "; ".join(changes[:20]) if changes
                   else "Settings already matched the default.")
-               + (f" WARNING: {result['warning']}." if result.get("warning") else ""))
+               + (f" WARNING: {result['warning']}." if result.get("warning") else "")
+               + (" | Retrying the arm every minute until 09:14." if result.get("retrying") else ""))
         level = "success" if result["ok"] and not result.get("warning") else (
             "error" if not result["ok"] else "warn")
+        # A failed arm that will be retried is journal-only; Telegram hears about it only if it stays failed.
+        event = "algo_update" if result["ok"] else ("none" if result.get("retrying") else "auto_arm_failed")
         with account_scope("master"):
-            log(msg, level=level, notification="algo_update" if result["ok"] else "auto_arm_failed", shared=True)
+            log(msg, level=level, notification=event, shared=True)
 
-    def news_brief(self, now: datetime) -> None:
-        """Once per trading day at 09:00-09:15 IST: Telegram today's news events + freeze windows, or no news."""
+    async def retry_arm(self, now: datetime) -> None:
+        """After a failed 09:00 arm: try again every minute; alert once if still failing at 09:14."""
+        retry = self._arm_retry
+        if not retry or time.monotonic() < retry["at"]:
+            return
         today = now.date().isoformat()
         minute = now.hour * 60 + now.minute
-        if self.news_brief_day == today or not DAILY_RESET_START <= minute < DAILY_RESET_END:
+        if retry["day"] != today or all(self.items[a].enabled for a in self.entry_accounts):
+            self._arm_retry = None
             return
-        if not session_for(now).trading_day:
+        retry["attempt"] += 1
+        try:
+            await self.set_enabled(True)
+        except HTTPException as exc:
+            if minute < ARM_RETRY_LAST:
+                retry["at"] = time.monotonic() + ARM_RETRY_SECONDS
+                logger.info("Algo 2 arm retry %d failed: %s", retry["attempt"], exc.detail)
+                return
+            self._arm_retry = None
+            if self.last_reset and self.last_reset.get("day") == today:
+                self.last_reset.update(ok=False, error=f"arm failed: {exc.detail}", retrying=False)
+            self.save_settings()
+            with account_scope("master"):
+                self.master._log(
+                    f"Algo 2 ARM FAILED after {retry['attempt']} attempts (09:00-{now.strftime('%H:%M')}): "
+                    f"{exc.detail}. Algo 2 will NOT trade - check the Algo 2 tab.",
+                    level="error", notification="auto_arm_failed", shared=True)
             return
-        self.news_brief_day = today
+        self._arm_retry = None
+        if self.last_reset and self.last_reset.get("day") == today:
+            self.last_reset.update(ok=True, error=None, retrying=False)
         self.save_settings()
         with account_scope("master"):
-            self.master._log(self.news.day_brief(now.date()), level="info", shared=True)
+            self.master._log(f"Algo 2 armed on retry {retry['attempt']} at {now.strftime('%H:%M')}: "
+                             f"{'PAPER' if self.dry_run else 'LIVE'}, accounts {','.join(self.entry_accounts)}.",
+                             level="success", notification="auto_armed", shared=True)
+
+    def eod_summary(self, now: datetime) -> None:
+        """Once per trading day at 15:35-16:30 IST: Telegram each account's Algo 2 P/L (real and paper)."""
+        today = now.date().isoformat()
+        minute = now.hour * 60 + now.minute
+        if self.eod_day == today or not EOD_START <= minute < EOD_END or not session_for(now).trading_day:
+            return
+        self.eod_day = today
+        self.save_settings()
+        lines = [f"📊 Algo 2 EOD {now.strftime('%d-%b %a')} ({'PAPER' if self.dry_run else 'LIVE'})"]
+        total = 0.0
+        for account in self.entry_accounts:
+            trades = self.account_trades_today(account, today)
+            real = [t for t in trades if not t["paper"]]
+            paper = [t for t in trades if t["paper"]]
+            net = sum(t["net"] for t in real)
+            total += net
+            line = f"{account.upper()}: {len(real)} trade(s) net ₹{net:+,.0f}"
+            if paper:
+                line += f" | paper {len(paper)} ₹{sum(t['net'] for t in paper):+,.0f}"
+            if any(t["state"] != "closed" for t in trades):
+                line += " | ⚠️ position still open"
+            lines.append(line)
+        if len(self.entry_accounts) > 1:
+            lines.append(f"TOTAL net ₹{total:+,.0f} (after est. charges)")
+        with account_scope("master"):
+            self.master._log("\n".join(lines), level="info", shared=True)
 
     async def panic_exit(self) -> Dict[str, Any]:
         for account, engine in self.all_engines():
@@ -1813,9 +1880,13 @@ class Algo2Group:
             except Exception:  # noqa: BLE001 - the default reset must never stop the signal loop
                 logger.exception("Algo 2 daily default reset failed")
             try:
-                self.news_brief(now_ist())
-            except Exception:  # noqa: BLE001 - the news message must never stop the signal loop
-                logger.exception("Algo 2 news brief failed")
+                await self.retry_arm(now_ist())
+            except Exception:  # noqa: BLE001 - the arm retry must never stop the signal loop
+                logger.exception("Algo 2 arm retry failed")
+            try:
+                self.eod_summary(now_ist())
+            except Exception:  # noqa: BLE001 - the EOD message must never stop the signal loop
+                logger.exception("Algo 2 EOD summary failed")
             try:
                 self.cache.schedule(now_ist(), [k for k in self.cfg.indices if get_index(k)])
                 await self.tick()

@@ -1589,6 +1589,24 @@ class ExpirySyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.get_expiry_list.await_count, 2)
         self.assertEqual(self.client.get_option_chain.await_args.args[1], "2099-10-19")
 
+    async def test_failing_expiry_list_backs_off_and_logs_once_per_streak(self):
+        from app.dhan_client import DhanAPIError
+        self.client.get_expiry_list.side_effect = DhanAPIError(400, "DH-905", "closed")
+        with patch.object(self.module, "get_dhan_client", return_value=self.client), \
+                patch.object(self.module, "market_hours", return_value=False), \
+                self.assertLogs("dhan.optionchain", "INFO") as logs:
+            for _ in range(3):
+                self.engine._last_fetch.clear()
+                await self.engine._fetch_one("NIFTY")
+            self.assertEqual(self.client.get_expiry_list.await_count, 1)   # backed off for 60 s
+            self.engine._list_retry_at["NIFTY"] -= 61
+            self.client.get_expiry_list.side_effect = None
+            self.engine._last_fetch.clear()
+            await self.engine._fetch_one("NIFTY")
+        self.assertEqual([r.levelname for r in logs.records], ["INFO", "INFO"])
+        self.assertIn("recovered", logs.records[-1].getMessage())
+        self.assertIsNone(self.engine.snapshot("NIFTY")["error"])
+
 
 class ArchiveTests(unittest.IsolatedAsyncioTestCase):
     def test_runs_only_outside_market_hours_once_per_day(self):

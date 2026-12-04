@@ -8,9 +8,12 @@ Sources
 * NSE corporate event calendar (board meetings / results of the heavyweight
   stocks), refreshed once a day. NSE publishes the DATE only, so these entries
   are informational unless ``block_untimed`` is switched on.
+* ForexFactory weekly calendar: high-impact USD (and INR, if listed) releases with
+  exact times, fetched by the 08:35 morning check and cached in ``ff_calendar.json``.
+  Most land after the Indian close (info only); one inside market hours freezes entries.
 
 There is no reliable free public API for Indian macro events with exact times,
-so timed macro events (CPI, GDP, policy) come from the JSON file.
+so timed Indian events (RBI policy, Budget, CPI) come from the JSON file.
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ import os
 import re
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import httpx
@@ -30,6 +33,11 @@ logger = logging.getLogger("dhan.algo2.news")
 NSE_HOME = "https://www.nseindia.com/companies-listing/corporate-filings-event-calendar"
 NSE_EVENTS_API = "https://www.nseindia.com/api/event-calendar"
 NSE_RETRY_SECONDS = 30 * 60
+# ForexFactory's public weekly calendar (no key). It has no INR rows today; INR is kept in case it appears.
+FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+FF_CURRENCIES = ("USD", "INR")
+MARKET_OPEN, MARKET_CLOSE = (9, 15), (15, 30)
+IST = timezone(timedelta(hours=5, minutes=30))
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -71,15 +79,18 @@ def _valid_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 class NewsEventFetcher:
     def __init__(self, directory: str, window_minutes: int = 15) -> None:
         self.path = os.path.join(directory, "events_calendar.json")
+        self.ff_path = os.path.join(directory, "ff_calendar.json")
         self.window_minutes = window_minutes
         self.block_untimed = False
         self._events: List[Dict[str, Any]] = []
         self._nse_events: List[Dict[str, Any]] = []
+        self._ff_events: List[Dict[str, Any]] = []
         self._nse_day: Optional[str] = None
         self._nse_error: Optional[str] = None
         self._nse_retry_at = 0.0
         self._nse_warned_day: Optional[str] = None
         self.load()
+        self._load_ff()
 
     # ----------------------------------------------------------- storage
     def load(self) -> None:
@@ -162,9 +173,71 @@ class NewsEventFetcher:
         self._nse_day = today.isoformat()
         self._nse_error = None
 
+    async def force_refresh_nse(self, symbols: Iterable[str], today: date) -> Optional[str]:
+        """Morning check: fetch now (ignoring today's cache/back-off); returns the error, if any."""
+        self._nse_day, self._nse_retry_at = None, 0.0
+        await self.refresh_nse(symbols, today)
+        return self._nse_error
+
+    # ------------------------------------------------------- ForexFactory
+    def _load_ff(self) -> None:
+        try:
+            with open(self.ff_path, "r", encoding="utf-8") as fh:
+                rows = json.load(fh).get("events", [])
+        except (OSError, ValueError, AttributeError):
+            return
+        self._ff_events = [e for e in (_valid_event(r) for r in rows if isinstance(r, dict)) if e]
+
+    @staticmethod
+    def parse_ff(rows: Any) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or row.get("impact") != "High" or row.get("country") not in FF_CURRENCIES:
+                continue
+            try:
+                at = datetime.fromisoformat(str(row.get("date"))).astimezone(IST)
+            except ValueError:
+                continue
+            title = str(row.get("title") or "").strip()[:80]
+            ev = _valid_event({"id": f"ff-{at:%Y%m%d%H%M}-{re.sub(r'[^A-Za-z0-9]+', '', title)[:24]}",
+                               "date": at.date().isoformat(), "time": at.strftime("%H:%M"),
+                               "name": f"{row['country']} {title}", "impact": "high", "source": "ff"})
+            if ev:
+                events.append(ev)
+        return sorted(events, key=lambda e: (e["date"], e["time"]))
+
+    async def refresh_ff(self) -> Tuple[int, Optional[str]]:
+        """Fetch this week's high-impact USD/INR events; returns (count, error)."""
+        try:
+            async with httpx.AsyncClient(headers=_HEADERS, timeout=15, follow_redirects=True) as client:
+                resp = await client.get(FF_URL)
+                resp.raise_for_status()
+                events = self.parse_ff(resp.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            return len(self._ff_events), f"ForexFactory calendar unavailable: {exc}"
+        self._ff_events = events
+        try:
+            tmp = self.ff_path + ".tmp"
+            os.makedirs(os.path.dirname(self.ff_path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"fetchedAt": datetime.now(IST).isoformat(timespec="seconds"), "events": events}, fh,
+                          indent=2)
+            os.replace(tmp, self.ff_path)
+        except OSError as exc:
+            logger.warning("ForexFactory cache not saved: %s", exc)
+        return len(events), None
+
     # ------------------------------------------------------------ freeze
     def events(self) -> List[Dict[str, Any]]:
-        return sorted(self._events + self._nse_events, key=lambda e: (e["date"], e["time"] or ""))
+        return sorted(self._events + self._nse_events + self._ff_events, key=lambda e: (e["date"], e["time"] or ""))
+
+    def in_market_hours(self, ev: Dict[str, Any]) -> bool:
+        """A timed event whose freeze window overlaps 09:15-15:30 (only those can block entries)."""
+        at = datetime.fromisoformat(f"{ev['date']}T{ev['time']}")
+        window = timedelta(minutes=self.window_minutes)
+        open_, close = at.replace(hour=MARKET_OPEN[0], minute=MARKET_OPEN[1]), \
+            at.replace(hour=MARKET_CLOSE[0], minute=MARKET_CLOSE[1])
+        return at + window >= open_ and at - window <= close
 
     def is_news_freeze_active(self, now: datetime) -> Tuple[bool, Optional[str]]:
         """True with the event name when ``now`` is within +/- window of a timed event today."""
@@ -187,15 +260,22 @@ class NewsEventFetcher:
         """Morning Telegram text: today's events and their freeze windows, or that there is no news."""
         events = [e for e in self.events() if e["date"] == day.isoformat()]
         head = f"📰 News {day.strftime('%d-%b %a')}"
-        if not events:
-            return f"{head}: Today no news - no freeze, Algo 2 trades as normal."
+        timed = [e for e in events if e["time"] and self.in_market_hours(e)]
+        if not timed and not any(not e["time"] and self.block_untimed for e in events):
+            head += ": Today no news in market hours - no freeze, Algo 2 trades as normal."
+            if not events:
+                return head
+            lines = [head]
+        else:
+            lines = [f"{head}: {len(events)} event(s)"]
         window = timedelta(minutes=self.window_minutes)
-        lines = [f"{head}: {len(events)} event(s)"]
         for ev in events:
-            if ev["time"]:
+            if ev["time"] and self.in_market_hours(ev):
                 at = datetime.fromisoformat(f"{ev['date']}T{ev['time']}")
                 lines.append(f"• {ev['time']} {ev['name']} -> freeze {at - window:%H:%M}-{at + window:%H:%M}, "
                              "no new entries (exits run as normal)")
+            elif ev["time"]:
+                lines.append(f"• {ev['time']} {ev['name']} (outside market hours: info only)")
             else:
                 lines.append(f"• {ev['name']} (no time: {'frozen all day' if self.block_untimed else 'info only'})")
         return "\n".join(lines)

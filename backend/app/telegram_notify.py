@@ -60,6 +60,8 @@ class NotificationHandler(logging.Handler):
         if not record.name.startswith("dhan.") or record.name.startswith("dhan.telegram"):
             return
         event = getattr(record, "telegram_event", None)
+        if event == "none":
+            return  # journal/log only, never Telegram
         if event not in EVENTS:
             if record.levelno < logging.WARNING:
                 return
@@ -116,6 +118,7 @@ class TelegramNotifier:
     BATCH_WAIT_SECONDS = BATCH_WAIT_SECONDS
     QUEUE_SIZE = 100
     MAX_EVENT_AGE_SECONDS = 600
+    REPEAT_SUPPRESS_SECONDS = 1800  # the same generic warning/error is sent at most every 30 min
 
     def __init__(self) -> None:
         self._queue: queue.Queue[tuple] = queue.Queue(self.QUEUE_SIZE)
@@ -169,11 +172,15 @@ class TelegramNotifier:
         mode = mode if mode in ("DRY-RUN", "LIVE", "PIN REQUIRED", "PIN SKIPPED") else ""
         label = label if label in ("Algo 1", "Algo 2") else ""
         detail = clean_detail(detail)
+        quiet = {e.strip() for e in self._settings.telegram_quiet_events.split(",") if e.strip()}
+        if event in quiet and level not in ("warn", "warning", "error"):
+            logger.info("Telegram quiet event not sent: %s", event)
+            return False
         with self._lock:
             if event in ("warning", "error", "api_error", "login_failed"):
                 key = (event, account, detail[:80])
                 previous = self._recent.get(key)
-                if previous is not None and now - previous < 60:
+                if previous is not None and now - previous < self.REPEAT_SUPPRESS_SECONDS:
                     self._suppressed += 1
                     return False
                 self._recent[key] = now
@@ -300,7 +307,8 @@ class TelegramNotifier:
         settings = self._settings
         if settings is None:
             raise RuntimeError("Telegram worker started without settings")
-        heartbeat_at = time.monotonic() + settings.telegram_heartbeat_seconds
+        heartbeat_every = settings.telegram_heartbeat_seconds
+        heartbeat_at = time.monotonic() + heartbeat_every if heartbeat_every else float("inf")
         next_send_at = 0.0
         sent_at: deque[float] = deque()
         try:
@@ -312,7 +320,7 @@ class TelegramNotifier:
                         "Telegram counters: sent=%s failed=%s dropped=%s suppressed=%s",
                         snapshot["sent"], snapshot["failed"], snapshot["dropped"], snapshot["suppressed"],
                     )
-                    heartbeat_at = time.monotonic() + settings.telegram_heartbeat_seconds
+                    heartbeat_at = time.monotonic() + heartbeat_every
                 try:
                     items = [self._queue.get(timeout=0.2)]
                 except queue.Empty:

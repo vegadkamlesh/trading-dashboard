@@ -1,8 +1,11 @@
-"""Generate fresh 24-hour Dhan access tokens every morning (weekends/holidays too) using Dhan TOTP login.
+"""Generate fresh 24-hour Dhan access tokens every evening (weekends/holidays too) using Dhan TOTP login.
 
+Scheduled at 18:00 IST with retries at 18:30, 19:00 and 19:30: a retry refreshes only the accounts whose
+token is not yet fresh, so after a successful 18:00 run the retries do nothing. Telegram gets a message
+only on a failure (or when a retry recovers one); the 08:50 morning report shows the token validity.
 Reads the PIN/TOTP secrets from an encrypted parameter only this function may read, updates
-just the token keys in the dashboard's Dhan parameter and reports the result to Telegram.
-The instance copies the new tokens into its .env before the service starts (sync_dhan_env.py).
+just the token keys in the dashboard's Dhan parameter. The 18:05 maintenance (monitor.py) copies the
+new tokens into the instance's .env and restarts the backend (sync_dhan_env.py).
 """
 
 import base64
@@ -34,6 +37,23 @@ ACCOUNTS = {
     "master": ("DHAN_CLIENT_ID", "DHAN_ACCESS_TOKEN"),
     "child": ("DHAN_CHILD_CLIENT_ID", "DHAN_CHILD_ACCESS_TOKEN"),
 }
+FRESH_HOURS = 20          # a token generated in this evening's window still has > 20 h left
+FINAL_ATTEMPT_MINUTE = 19 * 60 + 30
+
+
+def token_hours_left(token: str, now: float) -> float:
+    """Hours until the JWT ``exp`` claim; -1 when it cannot be read."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return (int(json.loads(base64.urlsafe_b64decode(payload))["exp"]) - now) / 3600
+    except (IndexError, KeyError, ValueError, TypeError):
+        return -1.0
+
+
+def stale_accounts(totp_config: dict, current: dict, now: float) -> list:
+    return [account for account, (_, token_key) in ACCOUNTS.items()
+            if totp_config.get(account) and token_hours_left(str(current.get(token_key) or ""), now) <= FRESH_HOURS]
 
 
 def totp(secret: str, at: float, step: int = 30, digits: int = 6) -> str:
@@ -123,24 +143,37 @@ def refresh(totp_config: dict, current: dict, accounts=None, generate=generate_t
 def handler(event, _context):
     event = event if isinstance(event, dict) else {}
     now = datetime.now(IST)
-    # Runs every day: weekend/holiday tokens are used for testing with the server started manually.
+    # Runs every day: weekend/holiday tokens are used for testing (the server is on 24x7).
     ssm = boto3.client("ssm")
     dhan_name, totp_name = os.environ["DHAN_PARAMETER"], os.environ["TOTP_PARAMETER"]
     totp_config = json.loads(ssm.get_parameter(Name=totp_name, WithDecryption=True)["Parameter"]["Value"])
     current = json.loads(ssm.get_parameter(Name=dhan_name, WithDecryption=True)["Parameter"]["Value"])
+    scheduled = event.get("scheduled") is True and not event.get("force")
     accounts = event.get("accounts") or None
+    if scheduled:
+        accounts = stale_accounts(totp_config, current, time.time())
+        if not accounts:
+            logger.info("All Dhan tokens are fresh; nothing to do")
+            return {"ok": True, "accounts": [], "skipped": True}
     updated, results = refresh(totp_config, current, accounts=accounts)
     if updated != current:
         ssm.put_parameter(Name=dhan_name, Type="SecureString", Overwrite=True,
                           Value=json.dumps(updated, separators=(",", ":")))
     ok = bool(results) and all(text.startswith("OK") for text in results.values())
-    lines = [f"Dhan token refresh {now:%d-%b %H:%M}: {'OK' if ok else 'PROBLEM'}"]
+    minute = now.hour * 60 + now.minute
+    final = not scheduled or minute >= FINAL_ATTEMPT_MINUTE
+    retried = scheduled and minute >= 18 * 60 + 25      # an earlier attempt today had failed
+    lines = [f"Dhan token refresh {now:%d-%b %H:%M}: {'OK' if ok else 'PROBLEM'}"
+             + (" (recovered on retry)" if ok and retried else "")]
     lines += [f"{name.title()}: {text}" for name, text in results.items()] or ["No TOTP accounts configured"]
     if not ok:
-        lines.append("Old token stays in place. Fix TOTP/PIN or update the token manually before 09:15.")
+        lines.append("Old token stays in place. "
+                     + ("Fix TOTP/PIN or update the token manually before 09:15." if final
+                        else "Retrying automatically in 30 min."))
     logger.info("Token refresh results: %s", results)
-    notify("\n".join(lines))
-    if not ok:
+    if not scheduled or not ok or retried:
+        notify("\n".join(lines))
+    if not ok and final:
         failed = [name for name, text in results.items() if not text.startswith("OK")]
         raise RuntimeError("Dhan token refresh failed for: " + (", ".join(failed) or "no accounts"))
-    return {"ok": True, "accounts": sorted(results)}
+    return {"ok": ok, "accounts": sorted(results)}

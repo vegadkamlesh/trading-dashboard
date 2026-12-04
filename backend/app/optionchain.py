@@ -25,8 +25,16 @@ from typing import Any, Dict, List, Optional
 from .config import get_settings
 from .dhan_client import DhanAPIError, get_dhan_client
 from .instruments import INDEX_REGISTRY, get_index
+from .market_calendar import is_trading_day
 
 logger = logging.getLogger("dhan.optionchain")
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def market_hours(now: Optional[datetime] = None) -> bool:
+    """Weekday 09:00-15:35 IST (pre-open through the 15:30 close)."""
+    now = now or datetime.now(IST)
+    return is_trading_day(now.date()) and (9, 0) <= (now.hour, now.minute) < (15, 35)
 
 
 @dataclass
@@ -116,6 +124,11 @@ class OptionChainEngine:
         self._min_gap = 3.5
         self._list_fetched_at: Dict[str, float] = {}
         self._list_retry_gap = 60.0   # a failing chain re-reads the expiry list at most once a minute
+        self._list_retry_at: Dict[str, float] = {}
+        self._error_state: Dict[str, tuple] = {}
+
+    ERROR_REPEAT_SECONDS = 1800.0
+    OFF_HOURS_POLL_SECONDS = 60.0
 
     # ---------- public read API (instant, non-blocking) ----------
     def snapshot(self, index_key: str) -> Optional[Dict[str, Any]]:
@@ -151,14 +164,18 @@ class OptionChainEngine:
         client = get_dhan_client()
         today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
         if self._expiry_day.get(key) != today:
+            if now < self._list_retry_at.get(key, 0.0):
+                return  # the expiry list failed recently; back off instead of hammering Dhan
             try:
                 # Early in the day (24x7 server) Dhan can still list yesterday's expiry; never use a past one.
                 self._expiries[key] = [e for e in await client.get_expiry_list(inst.sec_id) if str(e) >= today]
                 self._expiry_day[key] = today
                 self._list_fetched_at[key] = now
+                self._list_retry_at.pop(key, None)
                 if self._expiry_override.get(key) not in self._expiries[key]:
                     self._expiry_override.pop(key, None)
             except DhanAPIError as exc:
+                self._list_retry_at[key] = now + self._list_retry_gap
                 self._record_error(key, f"expiry list: {exc.error_message}")
                 return
 
@@ -185,6 +202,7 @@ class OptionChainEngine:
             )
             if selected == expiry:
                 self._snapshots[key] = snap
+        self._record_ok(key)
 
     def _record_error(self, key: str, message: str) -> None:
         prev = self._snapshots.get(key)
@@ -192,7 +210,19 @@ class OptionChainEngine:
             prev.error = message
         else:
             self._snapshots[key] = ChainSnapshot(key, "", 0.0, [], error=message)
-        logger.warning("Option chain error for %s: %s", key, message)
+        # One line per error streak (or changed message, or every 30 min) instead of every poll;
+        # outside market hours Dhan often rejects these calls, so it is info, not an alert.
+        now = time.monotonic()
+        last = self._error_state.get(key)
+        if last is not None and last[0] == message and now - last[1] < self.ERROR_REPEAT_SECONDS:
+            return
+        self._error_state[key] = (message, now)
+        log = logger.warning if market_hours() else logger.info
+        log("Option chain error for %s: %s", key, message)
+
+    def _record_ok(self, key: str) -> None:
+        if self._error_state.pop(key, None) is not None:
+            logger.info("Option chain for %s recovered", key)
 
     # ---------- background loop ----------
     async def _loop(self) -> None:
@@ -211,8 +241,8 @@ class OptionChainEngine:
                 if not self._running:
                     break
                 await self._fetch_one(key, force=True)
-                # Space out keys so two underlyings never burst together.
-                await asyncio.sleep(per_key_gap)
+                # Space out keys so two underlyings never burst together; idle slowly off-market.
+                await asyncio.sleep(per_key_gap if market_hours() else self.OFF_HOURS_POLL_SECONDS)
 
     async def start(self) -> None:
         if self._running:

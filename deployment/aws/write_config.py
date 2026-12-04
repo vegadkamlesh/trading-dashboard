@@ -31,7 +31,7 @@ def create_config(secret_file: Path, destination: Path) -> None:
         "TELEGRAM_ENABLED": "true",
         "TELEGRAM_BOT_TOKEN": token,
         "TELEGRAM_CHAT_ID": chat_id,
-        "TELEGRAM_HEARTBEAT_SECONDS": "900",
+        "TELEGRAM_HEARTBEAT_SECONDS": "0",
     }
     fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640)
     with os.fdopen(fd, "w", encoding="utf-8") as file:

@@ -69,10 +69,15 @@ class Settings(BaseSettings):
     telegram_enabled: bool = False
     telegram_bot_token: str = Field("", repr=False)
     telegram_chat_id: str = Field("", repr=False)
-    telegram_heartbeat_seconds: int = Field(900, ge=60)
+    # 0 = off (errors-only channel); otherwise at least 60 seconds.
+    telegram_heartbeat_seconds: int = Field(0, ge=0)
+    # Routine lifecycle events that are only logged, never sent (comma-separated EVENTS keys).
+    telegram_quiet_events: str = "startup,shutdown,heartbeat,feed_connected,archive"
 
     @model_validator(mode="after")
     def validate_telegram(self):
+        if 0 < self.telegram_heartbeat_seconds < 60:
+            raise ValueError("TELEGRAM_HEARTBEAT_SECONDS must be 0 (off) or at least 60")
         if self.telegram_enabled:
             import re
 

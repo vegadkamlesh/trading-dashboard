@@ -1,4 +1,8 @@
-"""Check dashboard availability and apply daily tokens in always-on mode."""
+"""Check dashboard availability and apply daily tokens in always-on mode.
+
+Always-on day: EC2 is stopped 06:00-08:30 IST (daily fresh boot), the 18:00 Dhan token refresh is
+applied with a backend restart at 18:05 (retries 18:35/19:05/19:35 only if the refresh was late).
+"""
 
 import logging
 import os
@@ -14,16 +18,23 @@ from market_holidays import is_trading_holiday
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+MORNING_STOP, MORNING_START = 6 * 60, 8 * 60 + 30          # always-on: EC2 off 06:00-08:30 IST
+TOKEN_APPLY_START, TOKEN_APPLY_END = 18 * 60 + 5, 19 * 60 + 45
+
 
 def expected_state(now: datetime) -> str:
     mode = os.environ.get("RUNTIME_MODE", "scheduled")
+    minute = now.hour * 60 + now.minute
     if mode == "always-on":
+        if MORNING_STOP - 5 <= minute < MORNING_STOP + 10 or MORNING_START <= minute < MORNING_START + 15:
+            return "grace"
+        if MORNING_STOP <= minute < MORNING_START:
+            return "stopped"
         return "running"
     if mode != "scheduled":
         raise ValueError(f"Unknown runtime mode: {mode}")
     if now.weekday() >= 5 or is_trading_holiday(now.date()):
         return "stopped"
-    minute = now.hour * 60 + now.minute
     if 9 * 60 + 10 <= minute < 16 * 60:
         return "running"
     if 8 * 60 + 55 <= minute < 9 * 60 + 10 or 16 * 60 <= minute < 16 * 60 + 15:
@@ -92,8 +103,8 @@ TOKEN_APPLY_COMMAND = r"""set -eu
 exec 9>/run/trading-dashboard-token-apply.lock
 flock -w 10 9
 clock=$(TZ=Asia/Kolkata date +%H%M)
-if test "$clock" -lt 0705 || test "$clock" -ge 0710; then
-    echo "Refusing token maintenance outside 07:05-07:10 IST" >&2
+if test "$clock" -lt 1805 || test "$clock" -ge 1945; then
+    echo "Refusing token maintenance outside 18:05-19:45 IST" >&2
     exit 1
 fi
 systemctl is-active --quiet trading-dashboard.service
@@ -103,8 +114,12 @@ set +a
 : "${DHAN_PARAMETER:?Dhan parameter is not configured}"
 : "${AWS_REGION:?AWS region is not configured}"
 modified=$(aws ssm get-parameter --region "$AWS_REGION" --name "$DHAN_PARAMETER" --query Parameter.LastModifiedDate --output text)
-minimum=$(TZ=Asia/Kolkata date -d "$(TZ=Asia/Kolkata date +%F) 07:00:00" +%s)
+minimum=$(TZ=Asia/Kolkata date -d "$(TZ=Asia/Kolkata date +%F) 17:55:00" +%s)
 if test "$(date -d "$modified" +%s)" -lt "$minimum"; then
+    if test "$clock" -lt 1935; then
+        echo "Dhan credentials not refreshed yet; the next 30-minute attempt will apply them"
+        exit 0
+    fi
     echo "Dhan credentials were not refreshed today; refusing backend restart" >&2
     exit 1
 fi
@@ -134,8 +149,8 @@ exit 1
 def apply_daily_tokens(ssm, instance_id: str, now: datetime) -> None:
     if os.environ.get("RUNTIME_MODE") != "always-on":
         raise RuntimeError("Daily token application requires always-on mode")
-    if not 7 * 60 + 5 <= now.hour * 60 + now.minute < 7 * 60 + 10:
-        raise RuntimeError("Refusing token maintenance outside 07:05-07:10 IST")
+    if not TOKEN_APPLY_START <= now.hour * 60 + now.minute < TOKEN_APPLY_END:
+        raise RuntimeError("Refusing token maintenance outside 18:05-19:45 IST")
     command = ssm.send_command(
         InstanceIds=[instance_id],
         DocumentName="AWS-RunShellScript",

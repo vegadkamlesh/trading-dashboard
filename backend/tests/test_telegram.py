@@ -23,6 +23,7 @@ def configured(**overrides):
         "telegram_bot_token": "123456:offline-test-token",
         "telegram_chat_id": "-100123456",
         "app_session_secret": "offline-test-session",
+        "telegram_quiet_events": "",
     }
     values.update(overrides)
     return Settings(**values)
@@ -270,6 +271,22 @@ class TelegramTests(unittest.TestCase):
         self.assertTrue(service.publish("algo_exit"))
         self.assertTrue(service.publish("algo_exit"))
         self.assertEqual(service.status()["suppressed"], 1)
+
+    def test_default_channel_is_errors_only(self):
+        settings = configured(telegram_quiet_events=Settings.model_fields["telegram_quiet_events"].default)
+        self.assertEqual(Settings.model_fields["telegram_heartbeat_seconds"].default, 0)
+        service = TelegramNotifier()
+        service._settings = settings
+        service._thread = MagicMock()
+        service._thread.is_alive.return_value = True
+        for event in ("startup", "shutdown", "heartbeat", "feed_connected", "archive"):
+            self.assertFalse(service.publish(event), event)
+        self.assertTrue(service.publish("archive", level="error", detail="S3 archive FAILED"))
+        self.assertTrue(service.publish("warning"))
+        with patch("app.telegram_notify.time.monotonic", return_value=time.monotonic() + 1700):
+            self.assertFalse(service.publish("warning"))   # same warning within 30 min stays grouped
+        with patch("app.telegram_notify.time.monotonic", return_value=time.monotonic() + 1900):
+            self.assertTrue(service.publish("warning"))
 
     def test_full_queue_is_explicit_and_does_not_wait_for_network(self):
         service = self.service()

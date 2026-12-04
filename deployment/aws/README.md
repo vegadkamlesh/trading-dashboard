@@ -119,16 +119,19 @@ Stop the local backend first: never run two engines against one Dhan account.
 ### Automatic daily Dhan token (TOTP)
 
 Dhan tokens last 24 hours. The `<stack>-token-refresh` Lambda runs every day
-at 07:00 IST, weekends and NSE holidays included, so a manually started server
+at **18:00 IST** (retrying every 30 min until 19:30 for any account whose token is
+not fresh), weekends and NSE holidays included, so a manually started server
 can be tested on non-trading days (in scheduled mode the server itself still
 auto-starts only on trading days). It logs in with Dhan's TOTP API
 (`auth.dhan.co/app/generateAccessToken`), checks each token with `/v2/profile`,
-writes only the token keys into `/<stack>/dhan` and posts the result to Telegram
-(never the token). An account that fails keeps its old token; the run raises
-the `<stack>-token-refresh` alarm. At 09:00 the service's `ExecStartPre` runs
+writes only the token keys into `/<stack>/dhan` and posts to Telegram only on
+failure, recovery or a manual run (never the token). An account that fails keeps
+its old token; the final 19:30 attempt raises the `<stack>-token-refresh` alarm.
+The evening slot avoids Dhan's occasional early-morning API outages, and the
+token stays valid through the next trading day. The service's `ExecStartPre` runs
 `sync_dhan_env.py` (as root, non-fatal), which copies the Dhan keys from
 `/<stack>/dhan` into `/opt/trading/backend/.env` before the app starts.
-In always-on mode, the daily 07:05 IST token-apply job synchronizes the refreshed
+In always-on mode, the daily 18:05 IST token-apply job synchronizes the refreshed
 credentials and briefly restarts only the backend; see the runtime mode below.
 
 One-time setup per account: Dhan Web → My Profile → DhanHQ Trading APIs →
@@ -166,20 +169,30 @@ Dhan sees for that account.
 ## Schedule and trading safety
 
 `RuntimeMode=scheduled` is the template default. The current operational choice
-is **`always-on`**: EC2 and both UI proxies remain running overnight, on weekends
-and on holidays. The weekday EC2 start/stop schedules are retained but disabled,
-and independent health monitoring expects a running, healthy backend at all times.
+is **`always-on`**: EC2 and both UI proxies run 24x7 (weekends and holidays included)
+**except 06:00–08:30 IST**, when the `<stack>-daily-morning-stop` / `-daily-morning-start`
+schedules stop and start EC2 (cost saving; Dhan is often down early morning anyway).
+The weekday 09:00/16:00 EC2 schedules are retained but disabled. Health monitoring
+expects a stopped instance 06:00–08:30 (grace 05:55–06:10 and 08:30–08:45) and a
+running, healthy backend otherwise; it alerts Telegram only on problems.
 Trading hours and strategy rules are unchanged; always-on does not mean 24-hour trading.
-Token refresh remains daily at 07:00 IST and the weekday 15:55 cost report is unchanged.
+The backend trades only Monday–Friday NSE trading days (holidays in `market_calendar.py`).
+Token refresh runs daily at 18:00 IST and the weekday 15:55 cost report is unchanged.
 
-At **07:05 IST every day**, a separate schedule applies freshly updated Dhan
+Daily timeline (IST): 06:00 EC2 stop → 08:30 EC2 start → 08:35 news fetch + URL tests
+→ 08:50 one Telegram morning report → 09:00 Algo 2 default reset + arm (retry every
+minute until 09:14) → trading → 15:35 EOD summary → 18:00 token refresh → 18:05 apply.
+
+At **18:05 IST every day** (re-run every 30 min until 19:45 if the token changed
+later), a separate schedule applies freshly updated Dhan
 credentials and briefly restarts only `trading-dashboard`; the UI proxies and EC2
 stay up, but API calls can be unavailable during backend startup. This maintenance
-is allowed only from 07:05 to before 07:10 IST, requires the backend to already be
-running and the Dhan parameter to have been updated since 07:00 that day, and
+is allowed only from 18:05 to before 19:45 IST, requires the backend to already be
+running and the Dhan parameter to have been updated since 17:55 that day (if not yet,
+the attempt waits for the next 30-minute run; still stale at 19:35 = failure), and
 verifies backend health before marking that token version as applied. A host-side
-lock and persisted marker prevent duplicate successful applications. The job
-does not intentionally retry; failures raise the monitor Lambda error alarm and
+lock and persisted marker prevent duplicate successful applications. Failures
+raise the monitor Lambda error alarm and
 use the existing Telegram alert delivery. Check Lambda and SSM output on failure;
 the usual host health check does not validate broker authentication.
 
@@ -423,8 +436,8 @@ administrator access. If the deployment profile has expired, refresh it with
 In scheduled runtime mode, the holiday-aware weekday 09:00 start and 16:00 stop
 schedules also control the remote UI: it is unavailable while EC2 is stopped.
 In the current always-on mode these power schedules are disabled; the same UI
-URL remains available 24x7 while EC2 is healthy. Daily 07:00 Dhan token refresh
-continues, followed by a brief backend-only restart at 07:05 in always-on mode.
+URL is available 24x7 except 06:00–08:30 IST (EC2 off). Daily 18:00 Dhan token refresh
+continues, followed by a brief backend-only restart at 18:05 in always-on mode.
 A manual start in scheduled mode on weekends or holidays must be stopped
 explicitly when finished; it incurs normal runtime charges. Boot and service
 readiness take additional time.

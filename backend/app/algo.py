@@ -50,6 +50,7 @@ from .dhan_client import DhanAPIError, get_trading_client as get_dhan_client, ge
 from .accounts import ACCOUNT_IDS, AccountId, account_credentials, account_scope, current_account
 from .feed import feed
 from .instruments import get_index, lot_size_for
+from .market_calendar import is_trading_day
 from .optionchain import engine as chain_engine
 from .opening_range import INTRADAY_FROM_TIME, WINDOW_END_MIN, WINDOW_START_MIN
 from .orders import _round_tick
@@ -84,7 +85,7 @@ def session_for(now: datetime) -> Session:
     if sp:
         o = int(sp["open"])
         return Session(True, o, o + 9, o + 10, int(sp["close"]), sp)
-    return Session(now.weekday() < 5, MARKET_OPEN_MIN, WINDOW_END_MIN, OR_READY_MIN, MARKET_CLOSE_MIN)
+    return Session(is_trading_day(now.date()), MARKET_OPEN_MIN, WINDOW_END_MIN, OR_READY_MIN, MARKET_CLOSE_MIN)
 
 
 def _hhmm(minute: int) -> str:

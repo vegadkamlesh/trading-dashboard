@@ -36,7 +36,7 @@ Parameters:
     Type: String
     AllowedValues: [scheduled, always-on]
     Default: scheduled
-    Description: Scheduled weekday EC2 operation or 24x7 operation with daily 07:05 backend token maintenance.
+    Description: Scheduled weekday EC2 operation, or always-on (EC2 off 06:00-08:30 IST daily, 18:00 token refresh + 18:05 backend restart).
   CostReportsEnabled:
     Type: String
     AllowedValues: ["true", "false"]
@@ -674,7 +674,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-token-refresh"
-      Description: Generate fresh Dhan access tokens with TOTP every trading morning.
+      Description: Generate fresh Dhan access tokens with TOTP every evening.
       Runtime: python3.12
       Architectures: [arm64]
       Handler: token_refresh.handler
@@ -729,16 +729,16 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-token-refresh"
-      Description: Generate fresh Dhan tokens every day at 07:00 India time (weekends and holidays too).
+      Description: Generate fresh Dhan tokens every day at 18:00 India time (retry 18:30/19:00/19:30 for stale tokens only).
       State: !If [AutomationOn, ENABLED, DISABLED]
-      ScheduleExpression: "cron(0 7 * * ? *)"
+      ScheduleExpression: "cron(0/30 18-19 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
       FlexibleTimeWindow:
         Mode: "OFF"
       Target:
         Arn: !GetAtt TokenRefreshFunction.Arn
         RoleArn: !GetAtt TokenRefreshSchedulerRole.Arn
-        Input: "{}"
+        Input: '{"scheduled":true}'
         DeadLetterConfig:
           Arn: !GetAtt SchedulerDeadLetterQueue.Arn
         RetryPolicy:
@@ -749,7 +749,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "${AWS::StackName}-token-refresh"
-      AlarmDescription: The 07:00 Dhan token refresh failed; check its CloudWatch logs.
+      AlarmDescription: The evening Dhan token refresh failed on its last (19:30) attempt; check its CloudWatch logs.
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions:
@@ -1006,9 +1006,9 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-daily-token-apply"
-      Description: Apply refreshed Dhan tokens at 07:05 IST without stopping EC2 or the UI proxy.
+      Description: Apply refreshed Dhan tokens at 18:05 IST (retry 18:35/19:05/19:35 if late) without stopping EC2.
       State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
-      ScheduleExpression: "cron(5 7 * * ? *)"
+      ScheduleExpression: "cron(5/30 18-19 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
       FlexibleTimeWindow:
         Mode: "OFF"
@@ -1021,6 +1021,46 @@ Resources:
         RetryPolicy:
           MaximumEventAgeInSeconds: 120
           MaximumRetryAttempts: 0
+
+  DailyMorningStop:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily-morning-stop"
+      Description: Always-on mode - stop EC2 at 06:00 IST every day for a fresh boot (market is closed).
+      State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
+      ScheduleExpression: "cron(0 6 * * ? *)"
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ec2:stopInstances"
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"InstanceIds":["${DashboardInstance}"]}'
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 600
+          MaximumRetryAttempts: 5
+
+  DailyMorningStart:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily-morning-start"
+      Description: Always-on mode - start EC2 at 08:30 IST every day (08:35 checks, 08:50 report, 09:00 arm).
+      State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
+      ScheduleExpression: "cron(30 8 * * ? *)"
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ec2:startInstances"
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"InstanceIds":["${DashboardInstance}"]}'
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 600
+          MaximumRetryAttempts: 10
 
   MonitorFailureAlarm:
     Type: AWS::CloudWatch::Alarm

@@ -209,6 +209,29 @@ class NewsFreezeTests(unittest.TestCase):
         self.assertEqual(Blocked.calls, 2)
         self.assertEqual([r.levelname for r in logs.records], ["WARNING", "INFO"])
 
+    def test_forexfactory_keeps_high_usd_in_ist_and_brief_marks_after_hours_as_info(self):
+        rows = [
+            {"title": "Non-Farm Employment Change", "country": "USD", "date": "2027-01-08T08:30:00-05:00",
+             "impact": "High"},
+            {"title": "Fed Chair Speaks", "country": "USD", "date": "2027-01-12T23:45:00-05:00", "impact": "High"},
+            {"title": "Retail Sales", "country": "USD", "date": "2027-01-08T08:30:00-05:00", "impact": "Medium"},
+            {"title": "GDP", "country": "EUR", "date": "2027-01-08T05:00:00-05:00", "impact": "High"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            news = NewsEventFetcher(tmp, window_minutes=15)
+            events = news.parse_ff(rows)
+            self.assertEqual([(e["date"], e["time"], e["name"]) for e in events],
+                             [("2027-01-08", "19:00", "USD Non-Farm Employment Change"),
+                              ("2027-01-13", "10:15", "USD Fed Chair Speaks")])
+            news._ff_events = events
+            after_hours = news.day_brief(date(2027, 1, 8))
+            self.assertIn("no news in market hours - no freeze", after_hours)
+            self.assertIn("19:00 USD Non-Farm Employment Change (outside market hours: info only)", after_hours)
+            self.assertFalse(news.is_news_freeze_active(datetime.fromisoformat("2027-01-08T11:00:00"))[0])
+            in_hours = news.day_brief(date(2027, 1, 13))
+            self.assertIn("10:15 USD Fed Chair Speaks -> freeze 10:00-10:30", in_hours)
+            self.assertTrue(news.is_news_freeze_active(datetime.fromisoformat("2027-01-13T10:05:00"))[0])
+
 
 class CalculationTests(unittest.TestCase):
     def test_net_delta_gex_pcr(self):
@@ -933,21 +956,55 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
                           return_value=datetime(2026, 11, 16, 9, 50, tzinfo=algo_module.IST)):
             self.assertEqual(g.flat_phase(), "news_freeze")
 
-    async def test_0900_news_telegram_once_per_trading_day(self):
+    async def test_failed_0900_arm_retries_each_minute_and_alerts_only_at_0914(self):
         g = self.group
-        with patch.object(g.master, "_log") as log:
-            for when in (datetime(2026, 12, 2, 8, 59, tzinfo=IST), datetime(2026, 12, 5, 9, 1, tzinfo=IST)):
-                g.news_brief(when)   # before 09:00 / Saturday: nothing
+        g.save_baseline()
+        refused = HTTPException(409, "master: arm refused - static IP")
+        arm = AsyncMock(side_effect=refused)
+        with patch.object(g, "set_enabled", arm), patch.object(g.master, "_log") as log:
+            await g.daily_reset(datetime(2026, 12, 2, 9, 0, 5, tzinfo=IST))
+            self.assertEqual(log.call_args.kwargs["notification"], "none")   # journal only, retrying
+            self.assertIn("Retrying", log.call_args.args[0])
+            calls = log.call_count
+            await g.retry_arm(datetime(2026, 12, 2, 9, 0, 30, tzinfo=IST))
+            self.assertEqual(arm.await_count, 1)                             # waits a minute
+            for minute in range(1, 14):
+                g._arm_retry["at"] = 0
+                await g.retry_arm(datetime(2026, 12, 2, 9, minute, tzinfo=IST))
+            self.assertEqual(log.call_count, calls)
+            g._arm_retry["at"] = 0
+            await g.retry_arm(datetime(2026, 12, 2, 9, 14, tzinfo=IST))
+            self.assertEqual(log.call_args.kwargs["notification"], "auto_arm_failed")
+            self.assertIn("ARM FAILED after 15 attempts", log.call_args.args[0])
+            self.assertIsNone(g._arm_retry)
+            # A later success clears the retry with one "armed" message.
+            g.reset_day = None
+            arm.side_effect = [refused, None]
+            await g.daily_reset(datetime(2026, 12, 3, 9, 0, tzinfo=IST))
+            g._arm_retry["at"] = 0
+            await g.retry_arm(datetime(2026, 12, 3, 9, 1, tzinfo=IST))
+        self.assertEqual(log.call_args.kwargs["notification"], "auto_armed")
+        self.assertTrue(g.last_reset["ok"])
+
+    async def test_eod_summary_once_per_trading_day_with_real_and_paper_net(self):
+        g = self.group
+        g.entry_accounts = ("master", "child")
+        trades = {"master": [{"net": -1200.0, "paper": True, "state": "closed"},
+                             {"net": 3400.0, "paper": False, "state": "closed"}],
+                  "child": [{"net": 500.0, "paper": False, "state": "closed"}]}
+        with patch.object(g, "account_trades_today", side_effect=lambda a, d: trades[a]), \
+                patch.object(g.master, "_log") as log:
+            for when in (datetime(2026, 12, 2, 15, 34, tzinfo=IST), datetime(2026, 12, 5, 15, 40, tzinfo=IST)):
+                g.eod_summary(when)   # before 15:35 / Saturday: nothing
             log.assert_not_called()
-            g.news_brief(datetime(2026, 12, 2, 9, 0, 5, tzinfo=IST))
-            g.news_brief(datetime(2026, 12, 2, 9, 3, tzinfo=IST))
-            log.assert_called_once()
-            self.assertIn("Today no news", log.call_args.args[0])
-            self.assertTrue(log.call_args.kwargs["shared"])
-            g.news.add({"date": "2026-12-03", "time": "10:00", "name": "RBI policy"})
-            g.news_brief(datetime(2026, 12, 3, 9, 0, tzinfo=IST))
-        self.assertIn("10:00 RBI policy -> freeze 09:45-10:15", log.call_args.args[0])
-        self.assertEqual(Algo2Group(self.tmp.name).news_brief_day, "2026-12-03")
+            g.eod_summary(datetime(2026, 12, 2, 15, 35, 5, tzinfo=IST))
+            g.eod_summary(datetime(2026, 12, 2, 15, 50, tzinfo=IST))
+        log.assert_called_once()
+        text = log.call_args.args[0]
+        self.assertIn("MASTER: 1 trade(s) net ₹+3,400 | paper 1 ₹-1,200", text)
+        self.assertIn("CHILD: 1 trade(s) net ₹+500", text)
+        self.assertIn("TOTAL net ₹+3,900", text)
+        self.assertEqual(Algo2Group(self.tmp.name).eod_day, "2026-12-02")
 
     async def test_tbs_gate_follows_futures_book(self):
         from app.algo2.microstructure import FULL
@@ -1598,7 +1655,7 @@ class DailyCacheTests(unittest.IsolatedAsyncioTestCase):
                               ensure_futures=AsyncMock())
         self.trades = MagicMock()
         self.trades.read_trades.return_value = [
-            {"date": "2026-11-10", "premiumPnl": 1200.0, "exitReason": "T1_FULL"},
+            {"date": "2026-11-11", "premiumPnl": 1200.0, "exitReason": "T1_FULL"},
             {"date": "2026-11-09", "premiumPnl": -500.0, "exitReason": "SL"}]
         self.client = MagicMock()
         self.client.place_order = AsyncMock(side_effect=AssertionError("cache must never trade"))
@@ -1619,24 +1676,24 @@ class DailyCacheTests(unittest.IsolatedAsyncioTestCase):
                 fh.write(json.dumps(r) + "\n")
 
     async def test_after_close_saves_candles_summary_once(self):
-        self.write("2026-11-10", "breakouts", [
+        self.write("2026-11-11", "breakouts", [
             {"type": "breakout", "index": "NIFTY", "side": "CALL", "taken": False,
              "blockers": ["news", "score 4/10 < 6"], "score": {"CALL": {"passed": 4, "total": 10}}},
             {"type": "outcome", "taken": False, "firstHit": "target_2R"}])
-        in_market = datetime(2026, 11, 10, 14, 0)
+        in_market = datetime(2026, 11, 11, 14, 0)
         self.assertFalse(self.cache.due(in_market))   # Master quota stays free for live trading
-        after = datetime(2026, 11, 10, 15, 35)
-        self.assertEqual(self.cache.pending_days(after), ["2026-11-10"])
+        after = datetime(2026, 11, 11, 15, 35)
+        self.assertEqual(self.cache.pending_days(after), ["2026-11-11"])
         task = self.cache.schedule(after, ["NIFTY"])
         await task
         # NIFTY spot + NIFTY fut + VIX + 6 heavyweights, 1-min candles, 3 s apart
         self.assertEqual(self.client.get_intraday.await_count, 9)
         first = self.client.get_intraday.await_args_list[0].args
-        self.assertEqual(first[2:], ("INDEX", "1", "2026-11-10 09:14:00", "2026-11-10 15:30:00"))
+        self.assertEqual(first[2:], ("INDEX", "1", "2026-11-11 09:14:00", "2026-11-11 15:30:00"))
         fut_call = next(c for c in self.client.get_intraday.await_args_list if c.args[2] == "FUTIDX")
         self.assertTrue(fut_call.kwargs["oi"])
         self.assertEqual(self.sleep.await_count, 9)
-        folder = os.path.join(self.tmp.name, "2026-11-10")
+        folder = os.path.join(self.tmp.name, "2026-11-11")
         fut = daily_cache._read_json(os.path.join(folder, "candles", "NIFTY_fut.json"))
         self.assertEqual([c["oi"] for c in fut["candles"]], [100.0, 120.0])
         summary = daily_cache._read_json(os.path.join(folder, "day_summary.json"))
@@ -1647,8 +1704,8 @@ class DailyCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["trades"]["master"], {"count": 1, "premiumPnl": 1200.0,
                                                        "exitReasons": {"T1_FULL": 1}})
         self.assertEqual(summary["candles"]["RELIANCE"], 2)
-        self.assertTrue(self.cache.is_done("2026-11-10"))
-        self.assertIsNone(self.cache.schedule(datetime(2026, 11, 10, 15, 50), ["NIFTY"]))
+        self.assertTrue(self.cache.is_done("2026-11-11"))
+        self.assertIsNone(self.cache.schedule(datetime(2026, 11, 11, 15, 50), ["NIFTY"]))
         self.client.place_order.assert_not_awaited()
 
     async def test_rate_limit_stops_and_retries_later_then_catches_up(self):

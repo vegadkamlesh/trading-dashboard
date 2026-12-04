@@ -42,6 +42,22 @@ class TokenWatchTests(unittest.TestCase):
         alerts = token_alerts({"master": jwt(exp)}, datetime(2026, 11, 5, 15, 45, tzinfo=IST), set(), False)
         self.assertEqual(alerts, [])
 
+    def test_auto_refresh_hides_routine_rotation_but_alerts_after_last_retry(self):
+        sent = set()
+        old = {"master": jwt(datetime(2026, 12, 4, 18, 0, tzinfo=IST))}       # Fri 18:00 rotation
+        for hour, minute in ((17, 10), (18, 2), (19, 40)):
+            self.assertEqual(token_alerts(old, datetime(2026, 12, 4, hour, minute, tzinfo=IST), sent, False,
+                                          auto=True), [])
+        failed = token_alerts(old, datetime(2026, 12, 4, 19, 45, tzinfo=IST), sent, False, auto=True)
+        self.assertEqual([lvl for lvl, _, _ in failed], ["error"])
+        self.assertIn("auto-refresh", failed[0][2])
+        new = {"master": jwt(datetime(2026, 12, 5, 18, 0, tzinfo=IST))}       # valid till Sat 18:00
+        self.assertEqual(token_alerts(new, datetime(2026, 12, 4, 20, 0, tzinfo=IST), set(), True, auto=True),
+                         [("info", "master", "TOKEN master valid till 05-Dec 18:00 IST (22.0h left).")])
+        stale = {"master": jwt(datetime(2026, 12, 5, 8, 0, tzinfo=IST))}
+        warn = token_alerts(stale, datetime(2026, 12, 4, 19, 50, tzinfo=IST), set(), False, auto=True)
+        self.assertEqual([lvl for lvl, _, _ in warn], ["warn"])
+
 
 if __name__ == "__main__":
     unittest.main()

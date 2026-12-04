@@ -100,11 +100,15 @@ async def trading_lifespan(app: FastAPI):
         await apply_startup_defaults()
         await algo2_group.start()
         logger.info("Algo 2 engine ready (ON/Live by default; controlled from the Algo 2 tab)")
+    from .morning_check import morning_check_loop
+    morning_task = asyncio.create_task(morning_check_loop(), name="morning-check") if s.is_configured() else None
     try:
         yield
     finally:
         token_stop.set()
         archive_task.cancel()
+        if morning_task:
+            morning_task.cancel()
         await algo2_group.stop()
         await engines.stop()
         await engine.stop()

@@ -439,8 +439,11 @@ reconcile and exit code; only the signal, levels and exits below differ.
    (config v11; was 15:00), exit still at stop / target / 15:15,
    no entry during a news freeze (event ±15 min). The news freeze is a gate for every score model,
    including v5/v7/v8 (before 2026-12-05 the feature models skipped it). Open positions still exit as normal.
-   Every trading day at 09:00–09:15 IST Telegram gets today's events with their freeze windows, or
-   "Today no news". Events come from the Algo 2 page calendar (`events_calendar.json`).
+   Today's events with their freeze windows (or "Today no news in market hours") are in the 08:50
+   morning-check Telegram report. Events come from the Algo 2 page calendar (`events_calendar.json`,
+   seeded with RBI/Budget dates), the NSE event calendar and ForexFactory high-impact USD releases
+   (`ff_calendar.json`, refreshed 08:35). Events whose ±15 min window is outside 09:15–15:30 are info only.
+   ForexFactory lists no INR events, so RBI/Budget/CPI times must stay in the calendar.
 2. CALL when spot breaks the last closed 5-min candle **high + buffer** (NIFTY 0.5 /
    SENSEX 1.5 pts); PUT when it breaks **low − buffer**. Each candle/side is tried once.
 3. **Gates + score** (PUT rules mirror CALL): all 🔒 gates must pass, and at least
@@ -845,11 +848,24 @@ The worker does not block trading on network I/O. Delivery is best-effort: bound
 backoff, about 1 second between sends and at most 19 sends per rolling minute
 (Telegram group pacing); a burst is gathered for 0.5 seconds into one message per account.
 Generic warning/error categories are grouped for 60 seconds, not sent for every
-tick/API poll. Queue drops, failures and grouping counters are visible in Settings.
+tick/API poll; the same generic warning/error is repeated at most every 30 minutes.
+Queue drops, failures and grouping counters are visible in Settings.
 Network retries may duplicate a notification; crashes can lose queued events.
 Shutdown drains only a bounded portion of the backlog and logs discarded events.
-Default heartbeat is 15 minutes (`TELEGRAM_HEARTBEAT_SECONDS`, minimum 60).
-It reports notification-worker activity/counters, **not** broker readiness.
+**The channel is errors-only by default.** There is no heartbeat (`TELEGRAM_HEARTBEAT_SECONDS=0`; set
+≥60 to re-enable). Startup, shutdown, heartbeat, feed-connected and archive messages
+(`TELEGRAM_QUIET_EVENTS`) are logged only unless they are warnings/errors. What still reaches
+Telegram: trades/orders, algo errors, a failed 09:00 arm (after retrying every minute until 09:14),
+and two daily reports:
+
+* **08:50 IST morning check** (`app/morning_check.py`, every day). At 08:35 it fetches the news
+  in the background (NSE event calendar, ForexFactory high-impact USD calendar, RSS headlines) and
+  tests every outside service: Dhan `/v2/profile` per account, the four Dhan WebSocket hosts, the
+  Dhan scrip master, NSE archives, Yahoo Finance, ForexFactory, the RSS feeds and the S3 archive.
+  At 08:50 ONE message: "All OK" or the list of failures, token validity, today's news with freeze
+  windows (or "Today no news in market hours") and whether today is a trading day. A server started
+  later sends it at once, up to 09:15.
+* **15:35 IST Algo 2 EOD**: per-account trades, real net and paper net (trading days only).
 Disabled by default; normal single-user Telegram Bot API messaging is free within
 [Telegram limits](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this).
 No paid broadcasts or inbound Telegram trading commands are enabled.
