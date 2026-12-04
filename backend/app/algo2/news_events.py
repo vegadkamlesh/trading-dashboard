@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -28,6 +29,7 @@ logger = logging.getLogger("dhan.algo2.news")
 
 NSE_HOME = "https://www.nseindia.com/companies-listing/corporate-filings-event-calendar"
 NSE_EVENTS_API = "https://www.nseindia.com/api/event-calendar"
+NSE_RETRY_SECONDS = 30 * 60
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -75,6 +77,8 @@ class NewsEventFetcher:
         self._nse_events: List[Dict[str, Any]] = []
         self._nse_day: Optional[str] = None
         self._nse_error: Optional[str] = None
+        self._nse_retry_at = 0.0
+        self._nse_warned_day: Optional[str] = None
         self.load()
 
     # ----------------------------------------------------------- storage
@@ -121,7 +125,7 @@ class NewsEventFetcher:
     # -------------------------------------------------------------- NSE
     async def refresh_nse(self, symbols: Iterable[str], today: date) -> None:
         """Pull heavyweight board-meeting / results dates from NSE once per day (date only)."""
-        if self._nse_day == today.isoformat():
+        if self._nse_day == today.isoformat() or time.monotonic() < self._nse_retry_at:
             return
         wanted = {s.upper() for s in symbols}
         try:
@@ -131,8 +135,14 @@ class NewsEventFetcher:
                 resp.raise_for_status()
                 rows = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
+            # Called from the signal loop: back off so a blocked NSE site neither slows ticks nor floods alerts.
+            self._nse_retry_at = time.monotonic() + NSE_RETRY_SECONDS
             self._nse_error = f"NSE event calendar unavailable: {exc}"
-            logger.warning(self._nse_error)
+            if self._nse_warned_day != today.isoformat():
+                self._nse_warned_day = today.isoformat()
+                logger.warning(f"{self._nse_error} (retry every {NSE_RETRY_SECONDS // 60} min, informational only)")
+            else:
+                logger.info(self._nse_error)
             return
         events: List[Dict[str, Any]] = []
         for row in rows if isinstance(rows, list) else []:

@@ -178,6 +178,37 @@ class NewsFreezeTests(unittest.TestCase):
             self.assertIn("2026-12-04", dates)
             self.assertIn("2027-02-05", dates)
 
+    def test_blocked_nse_calendar_backs_off_and_warns_once(self):
+        from app.algo2 import news_events
+
+        class Blocked:
+            calls = 0
+
+            def __init__(self, **_):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def get(self, url):
+                Blocked.calls += 1
+                raise news_events.httpx.ConnectError("403")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(news_events.httpx, "AsyncClient", Blocked), \
+                self.assertLogs("dhan.algo2.news", level="INFO") as logs:
+            news = NewsEventFetcher(tmp)
+            day = date(2026, 12, 4)
+            asyncio.run(news.refresh_nse(["TCS"], day))
+            asyncio.run(news.refresh_nse(["TCS"], day))   # inside the back-off: no request
+            news._nse_retry_at = 0.0                        # back-off over
+            asyncio.run(news.refresh_nse(["TCS"], day))
+        self.assertEqual(Blocked.calls, 2)
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING", "INFO"])
+
 
 class CalculationTests(unittest.TestCase):
     def test_net_delta_gex_pcr(self):
