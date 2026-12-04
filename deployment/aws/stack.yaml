@@ -36,7 +36,7 @@ Parameters:
     Type: String
     AllowedValues: [scheduled, always-on]
     Default: scheduled
-    Description: Scheduled weekday EC2 operation, or always-on (EC2 off 06:00-08:30 IST daily, 18:00 token refresh + 18:05 backend restart).
+    Description: scheduled (weekday EC2) or always-on (EC2 off 06:00-08:30 IST).
   CostReportsEnabled:
     Type: String
     AllowedValues: ["true", "false"]
@@ -729,7 +729,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-token-refresh"
-      Description: Generate fresh Dhan tokens every day at 18:00 India time (retry 18:30/19:00/19:30 for stale tokens only).
+      Description: Dhan token refresh 18:00 IST (stale-only retries to 19:30).
       State: !If [AutomationOn, ENABLED, DISABLED]
       ScheduleExpression: "cron(0/30 18-19 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
@@ -749,7 +749,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "${AWS::StackName}-token-refresh"
-      AlarmDescription: The evening Dhan token refresh failed on its last (19:30) attempt; check its CloudWatch logs.
+      AlarmDescription: Dhan token refresh failed at 19:30; check its logs.
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions:
@@ -1006,7 +1006,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-daily-token-apply"
-      Description: Apply refreshed Dhan tokens at 18:05 IST (retry 18:35/19:05/19:35 if late) without stopping EC2.
+      Description: Apply Dhan tokens 18:05 IST (retries to 19:35).
       State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
       ScheduleExpression: "cron(5/30 18-19 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
@@ -1026,7 +1026,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-daily-morning-stop"
-      Description: Always-on mode - stop EC2 at 06:00 IST every day for a fresh boot (market is closed).
+      Description: Always-on - stop EC2 06:00 IST.
       State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
       ScheduleExpression: "cron(0 6 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
@@ -1046,7 +1046,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-daily-morning-start"
-      Description: Always-on mode - start EC2 at 08:30 IST every day (08:35 checks, 08:50 report, 09:00 arm).
+      Description: Always-on - start EC2 08:30 IST.
       State: !If [AlwaysOnAutomation, ENABLED, DISABLED]
       ScheduleExpression: "cron(30 8 * * ? *)"
       ScheduleExpressionTimezone: Asia/Kolkata
