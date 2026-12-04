@@ -72,6 +72,18 @@ class MorningCheckTests(unittest.TestCase):
         self.assertEqual((record.telegram_event, record.telegram_level), ("algo_update", "error"))
         self.assertIn("\n", record.telegram_detail)
         self.assertEqual(MorningCheck(self.check.state_file, news=self.news).report_day, "2027-01-05")
+    def test_rss_is_one_check_that_passes_while_any_feed_works(self):
+        from app.news import DEFAULT_FEEDS
+        self.news.force_refresh_nse = AsyncMock(return_value=None)
+        self.news.refresh_ff = AsyncMock(return_value=(2, None))
+        feed = {"items": [{"title": "RBI hikes", "source": DEFAULT_FEEDS[0][0], "sentiment": {"impact": "high"}}]}
+        with patch("app.news.fetch_news", AsyncMock(return_value=feed)):
+            probes = asyncio.run(self.check._fetch_news(at("2027-01-05", "08:35").date()))
+        self.assertIn(("RSS headlines", True, f"1/{len(DEFAULT_FEEDS)} feeds"), probes)
+        self.assertEqual(self.check.headlines, ["RBI hikes"])
+        with patch("app.news.fetch_news", AsyncMock(return_value={"items": []})):
+            probes = asyncio.run(self.check._fetch_news(at("2027-01-05", "08:35").date()))
+        self.assertIn(("RSS headlines", False, f"0/{len(DEFAULT_FEEDS)} feeds"), probes)
 
 
 if __name__ == "__main__":

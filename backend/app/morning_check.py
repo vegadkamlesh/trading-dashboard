@@ -168,8 +168,9 @@ class MorningCheck:
             feed = {"items": [], "error": str(exc)}
         items = feed.get("items") or []
         sources = {i.get("source") for i in items}
-        for name, _url in DEFAULT_FEEDS:
-            probes.append((f"RSS {name}", name in sources, "ok" if name in sources else "no items"))
+        # Moneycontrol/Business Standard 403 AWS IPs permanently; headlines are fine while any feed works.
+        working = [name for name, _url in DEFAULT_FEEDS if name in sources]
+        probes.append(("RSS headlines", bool(working), f"{len(working)}/{len(DEFAULT_FEEDS)} feeds"))
         high = [i for i in items if (i.get("sentiment") or {}).get("impact") == "high"]
         self.headlines = [str(i.get("title"))[:140] for i in high[:3]]
         return probes
