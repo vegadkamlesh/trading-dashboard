@@ -1429,8 +1429,15 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         g.day_plan = {"day": algo_module.now_ist().date().isoformat(), "accounts": {"master": {"balance": 100000.0}}}
         self.assertEqual((g.trade_lots("master"), g.budget_capital("master")), (2, 90000.0))
         self.assertIn("books 50k + 40k -> 2 lot | budget Rs90,000", g.day_plan_text(algo_module.now_ist()))
-        g.day_plan["accounts"]["master"]["balance"] = None   # unread balance: old 1-lot fallback
-        self.assertEqual((g.trade_lots("master"), g.budget_capital("master")), (1, 40000.0))
+        g.day_plan["accounts"]["master"]["balance"] = None   # unread balance: no books (entries fail closed)
+        self.assertIsNone(g.day_books("master"))
+        self.assertIn("NOT READ -> real entries paused", g.day_plan_text(algo_module.now_ist()))
+
+    async def test_budget_books_unread_balance_pauses_real_entries(self):
+        entered, b = await self.first3_paper_day(None)
+        self.assertEqual(entered, [(0, True), (1, True), (2, True)])
+        self.assertIsNone(b["books"])
+        self.assertIn("balance not read yet", self.group._blocked_recent[-1])
 
     async def test_v11_config_and_saved_default_move_to_v12_paper3_budget_books(self):
         saved = {**engine_module.asdict(self.engine.cfg), "config_version": 11, "max_day_lots": 3,

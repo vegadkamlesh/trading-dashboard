@@ -558,7 +558,8 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     12k+ → 10k, below 12k → none). Lots per trade = number of books (max `max_day_lots` = 10),
     budget = sum of books. Examples: ₹21k → 10k/1 lot; ₹51k → 40k/1 lot; ₹61k → 50k/1 lot;
     ₹1L → 50k+40k/2 lots; ₹1.56L → 3×50k/3 lots; below ₹12k → first 3 PAPER only, no real
-    trades. The saved 09:00 default (`baseline.json` v10/v11) moves to v12 once on upgrade.
+    trades. If the balance cannot be read, real entries are paused (fail closed; first 3 stay
+    PAPER) and the balance is re-read every minute. The saved 09:00 default (`baseline.json` v10/v11) moves to v12 once on upgrade.
     Live-log backtest 16-Nov–7-Dec (14 days, 1 lot): ₹20k +₹44,497, ₹30k +₹54,960, ₹40k +₹54,417.
 - With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute

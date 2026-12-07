@@ -2452,6 +2452,10 @@ class Algo2Group:
                 lines.append(f"{tag.get(account, account)}: balance {rs(bal)} -> books {parts} -> "
                              f"{len(books)} lot | budget {rs(sum(books))}{low}")
                 continue
+            if c.budget_tiers and bal is None:
+                lines.append(f"{tag.get(account, account)}: balance NOT READ -> real entries paused "
+                             "(first 3 PAPER only) until the balance is read")
+                continue
             low = f" (below {rs(cap)}: trade only if premium fits)" if bal is not None and bal < cap else ""
             lines.append(f"{tag.get(account, account)}: balance {rs(bal) if bal is not None else 'NOT READ'} "
                          f"-> {lots} lot | budget {rs(self.budget_capital(account))}{low}")
@@ -2654,6 +2658,11 @@ class Algo2Group:
                 b = self.budget(account, today)
                 lots = self.trade_lots(account) or 1
                 need = premium_now * lot_size_for(key) * lots
+                if self.cfg.budget_tiers and b["books"] is None and b["trades"] >= FIRST3_TRADES:
+                    # Fail closed: no real money without a read balance (plan_day retries every minute).
+                    self._skip(key, buy, m, "opening balance not read yet: real entries paused "
+                                            "(budget books need the Dhan balance)", account)
+                    return
                 if b["active"] and b["books"] == []:
                     self._skip(key, buy, m, f"opening balance Rs{b['openingBalance']:,.0f} < Rs12k: "
                                             "no budget book today (first 3 PAPER only)", account)
