@@ -1368,6 +1368,85 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         eng._today_trades.append({**self.closed_trade("CALL", -5000.0, "10:05:00"), "dryRun": True})
         self.assertEqual(eng._today_pnl(), (200.0, 2))   # paper P&L is not money
 
+    async def first3_paper_day(self, balance):
+        """LIVE, first3_paper + budget books, money in the account: 4 CALL signals -> [(slot, paper?)], skips."""
+        g, eng = self.group, self.engine
+        g.dry_run, eng.enabled, g.entry_accounts = False, True, ["master"]
+        g.cfg.first3_rule, g.cfg.allow_overlap, g.cfg.virtual_capital = True, True, 40000.0
+        g.cfg.first3_paper, g.cfg.budget_tiers, g.cfg.max_day_lots = True, True, 10
+        now = algo_module.now_ist()
+        today = now.date().isoformat()
+        g.day_plan = {"day": today, "accounts": {"master": {"balance": balance}}}
+        eng._today_trades = []
+
+        async def prep(leg, s, exclude=None):
+            leg.strike, leg.security_id, leg.prepared_side = 23500.0 + 50 * len(exclude or []), 7, s
+        entered = []
+
+        def fake_enter(engine):
+            async def run(leg, s):
+                entered.append((engine.slot, engine._is_dry()))
+                engine._day = today
+                engine._position = self.position(option_type=s, security_id=7 + engine.slot,
+                                                 dry_run=engine._is_dry())
+            return run
+        patches = [p for e in g.slots["master"] for p in (
+            patch.object(e, "_enter", side_effect=fake_enter(e)), patch.object(e, "_log"))]
+        with patch.object(eng, "_prepare_contract", side_effect=prep), \
+                patch.object(engine_module.feed, "price", return_value=100.0), patch.object(g, "save_settings"):
+            for p in patches:
+                p.start()
+            try:
+                for _ in range(4):
+                    await g._dispatch("NIFTY", "CALL", self.v5_metrics())
+            finally:
+                for p in patches:
+                    p.stop()
+        return entered, g.budget("master", today)
+
+    async def test_first3_paper_takes_first_three_as_paper_even_with_money(self):
+        entered, b = await self.first3_paper_day(61000.0)
+        self.assertEqual(entered, [(0, True), (1, True), (2, True), (3, False)])
+        self.assertEqual((b["books"], b["capital"], b["lots"], b["paper"]), ([50000.0], 50000.0, 1, 3))
+
+    async def test_budget_books_below_12k_trade_first_three_paper_only(self):
+        entered, b = await self.first3_paper_day(11999.0)
+        self.assertEqual(entered, [(0, True), (1, True), (2, True)])
+        self.assertEqual((b["books"], b["capital"]), ([], 0.0))
+        self.assertIn("< Rs12k", self.group._blocked_recent[-1])
+
+    def test_balance_books_examples(self):
+        cases = [(8000, []), (11999, []), (12000, [10]), (21999, [10]), (22000, [20]), (31000, [20]),
+                 (32000, [30]), (41999, [30]), (42000, [40]), (51000, [40]), (52000, [50]), (61000, [50]),
+                 (63999, [50]), (64000, [50, 10]), (74000, [50, 20]), (100000, [50, 40]), (104000, [50, 50]),
+                 (116000, [50, 50, 10]), (150000, [50, 50, 40]), (156000, [50, 50, 50]),
+                 (200000, [50, 50, 50, 40]), (300000, [50] * 5 + [30]), (1000000, [50] * 10)]
+        for balance, books in cases:
+            self.assertEqual(engine_module.balance_books(balance, 10), [b * 1000.0 for b in books], balance)
+        self.assertEqual(engine_module.balance_books(200000, 3), [50000.0] * 3)
+        g = self.group
+        g.cfg.virtual_capital, g.cfg.max_day_lots, g.cfg.budget_tiers = 40000.0, 10, True
+        g.day_plan = {"day": algo_module.now_ist().date().isoformat(), "accounts": {"master": {"balance": 100000.0}}}
+        self.assertEqual((g.trade_lots("master"), g.budget_capital("master")), (2, 90000.0))
+        self.assertIn("books 50k + 40k -> 2 lot | budget Rs90,000", g.day_plan_text(algo_module.now_ist()))
+        g.day_plan["accounts"]["master"]["balance"] = None   # unread balance: old 1-lot fallback
+        self.assertEqual((g.trade_lots("master"), g.budget_capital("master")), (1, 40000.0))
+
+    async def test_v11_config_and_saved_default_move_to_v12_paper3_budget_books(self):
+        saved = {**engine_module.asdict(self.engine.cfg), "config_version": 11, "max_day_lots": 3,
+                 "trade_windows": "09:45-14:00", "entry_cutoff": "14:00", "min_score": 4}
+        with patch.object(self.engine._store, "load_state", return_value={"config": saved}), \
+                patch.object(self.engine, "_persist"):
+            self.engine._restore()
+        cfg = self.engine.cfg
+        self.assertEqual((cfg.first3_paper, cfg.budget_tiers, cfg.max_day_lots, cfg.min_score, cfg.config_version),
+                         (True, True, 10, 4, engine_module.CONFIG_VERSION))
+        with open(os.path.join(self.tmp.name, "baseline.json"), "w", encoding="utf-8") as fh:
+            json.dump({"configVersion": 11, "accounts": ["master"], "configs": {"master": saved}}, fh)
+        want = Algo2Group(self.tmp.name).baseline["configs"]["master"]
+        self.assertEqual((want["first3_paper"], want["budget_tiers"], want["max_day_lots"], want["min_score"],
+                          want["trade_windows"]), (True, True, 10, 4, "09:45-14:00"))
+
     async def test_enter_paper_in_live_mode_never_reaches_the_broker(self):
         g, eng = self.group, self.engine
         g.dry_run, eng.enabled, eng._position, eng.cfg.fixed_lots = False, True, None, 1
@@ -1407,7 +1486,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((cfg.allow_overlap, cfg.first3_rule, cfg.virtual_capital, cfg.fixed_lots, cfg.strike_mode,
                           cfg.tbs_gate, cfg.depth200_gate, cfg.max_hold_minutes, cfg.trade_limit,
                           cfg.max_day_lots, cfg.config_version),
-                         (True, True, 40000.0, 1, "atm", True, False, 0, False, 3, engine_module.CONFIG_VERSION))
+                         (True, True, 40000.0, 1, "atm", True, False, 0, False, 10, engine_module.CONFIG_VERSION))
 
     async def test_v10_config_and_saved_default_move_to_1400_entry_cutoff(self):
         saved = {**engine_module.asdict(self.engine.cfg), "config_version": 10, "trade_windows": "09:45-15:00",
@@ -1417,7 +1496,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.engine._restore()
         cfg = self.engine.cfg
         self.assertEqual((cfg.trade_windows, cfg.entry_cutoff, cfg.exit_time, cfg.min_score, cfg.max_day_lots),
-                         ("09:45-14:00", "14:00", "15:15", 4, 2))
+                         ("09:45-14:00", "14:00", "15:15", 4, 10))
         self.assertFalse(self.group.in_window(14 * 60))
         self.assertTrue(self.group.in_window(13 * 60 + 59))
         old = {**saved, "config_version": 10}

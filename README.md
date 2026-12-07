@@ -551,6 +551,15 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     `entry_cutoff` 14:00. Trades opened before 14:00 still exit only on stop, target or 15:15.
     The saved 09:00 default (`baseline.json`) is moved to the same window once on upgrade.
     Backtest 16-Nov–3-Dec (12 days): +₹74,224 vs +₹60,223, worst day −₹9,715 vs −₹13,819.
+  - **First 3 always PAPER + budget books** (config v12, 8-Dec-2026): `first3_paper` makes the
+    first 3 trades of the day PAPER even with money in the account (decision only). `budget_tiers`
+    replaces "1 lot per ₹40k": the 09:15 balance is split into books — every full ₹52k is a ₹50k
+    book, the rest the biggest tier it covers with ₹2k spare (42k+ → 40k, 32k+ → 30k, 22k+ → 20k,
+    12k+ → 10k, below 12k → none). Lots per trade = number of books (max `max_day_lots` = 10),
+    budget = sum of books. Examples: ₹21k → 10k/1 lot; ₹51k → 40k/1 lot; ₹61k → 50k/1 lot;
+    ₹1L → 50k+40k/2 lots; ₹1.56L → 3×50k/3 lots; below ₹12k → first 3 PAPER only, no real
+    trades. The saved 09:00 default (`baseline.json` v10/v11) moves to v12 once on upgrade.
+    Live-log backtest 16-Nov–7-Dec (14 days, 1 lot): ₹20k +₹44,497, ₹30k +₹54,960, ₹40k +₹54,417.
 - With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute
   as that exit** (exit 12:36:29 → next entry from 12:37:00; a touch in the exit minute is spent).

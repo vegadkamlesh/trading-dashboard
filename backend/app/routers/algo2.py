@@ -42,6 +42,8 @@ class ConfigPatch(BaseModel):
     depth200_gate: Optional[bool] = None
     allow_overlap: Optional[bool] = None
     first3_rule: Optional[bool] = None
+    first3_paper: Optional[bool] = None
+    budget_tiers: Optional[bool] = None
     virtual_capital: Optional[float] = None
     fixed_lots: Optional[int] = None
     max_day_lots: Optional[int] = None

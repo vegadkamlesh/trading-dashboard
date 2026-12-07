@@ -505,7 +505,7 @@ function SettingsCard({ st, busy, call }: { st: Algo2Status; busy: boolean; call
   };
   const flag = (k: "data_sl" | "partial_booking" | "capital_sl_cap" | "stop_after_sl" | "priority_over_algo1"
     | "trade_limit" | "oi_wall_target" | "first_touch_only" | "atm_fallback" | "skip_expiry_eve" | "stop_after_loss"
-    | "allow_overlap" | "first3_rule" | "tbs_gate" | "depth200_gate", label: string) => (
+    | "allow_overlap" | "first3_rule" | "first3_paper" | "budget_tiers" | "tbs_gate" | "depth200_gate", label: string) => (
     <label className="flex items-center gap-1 text-xs">
       <input type="checkbox" disabled={busy} checked={!!st.config[k]}
         onChange={(e) => call("/api/algo2/config", { [k]: e.target.checked }, `${label} ${e.target.checked ? "ON" : "OFF"}`)} />
@@ -537,6 +537,8 @@ function SettingsCard({ st, busy, call }: { st: Algo2Status; busy: boolean; call
         {flag("depth200_gate", "200-depth gate")}
         {flag("allow_overlap", "Overlap: new signal while trades are open")}
         {flag("first3_rule", "First-3 rule (only / flip / normal)")}
+        {flag("first3_paper", "First 3 trades always PAPER")}
+        {flag("budget_tiers", "Budget books (52k → 50k, 42k → 40k … 12k → 10k)")}
         <label className="flex items-center gap-1 text-xs">Strike
           <select className="input" disabled={busy} value={String(st.config.strike_mode ?? "itm")}
             onChange={(e) => call("/api/algo2/config", { strike_mode: e.target.value }, `Strike mode ${e.target.value.toUpperCase()}`)}>
@@ -610,9 +612,10 @@ function ExitRulesCard({ st }: { st: Algo2Status }) {
     c.max_hold_minutes > 0 ? `${c.max_hold_minutes}-minute rule: T1 not reached in ${c.max_hold_minutes} min → exit (theta).` : "Hold-time rule: OFF.",
     `Time exit: ${c.exit_time} (before Dhan INTRADAY auto square-off). New entries till ${c.entry_cutoff}, windows ${c.trade_windows}.`,
     `Trades: ${c.trade_limit ? `max ${c.max_trades}/day` : "no daily limit"}, ${c.allow_overlap ? "overlap ON — new signals enter while earlier trades are open (max 10 per account)" : "one at a time — next only after the previous one closes"}${c.stop_after_sl ? "; after any stop-loss exit no more trades today" : ""}${c.stop_after_loss ? "; after any loss no more trades today" : ""}.`,
-    c.first3_rule ? "First-3 rule: first 3 trades always taken (no money in the Dhan account → PAPER trade, counts only for the decision); then all same side + avg ≥ 0 → only that side, all same side + avg < 0 → every signal buys the opposite side, mixed → normal." : "First-3 rule: OFF.",
-    Number(c.virtual_capital) > 0 && Number(c.max_day_lots) > 0 ? `Lots per day: at 09:15 the Dhan balance sets the day's lots — 1 lot per Rs${Number(c.virtual_capital).toLocaleString("en-IN")} (below that still 1 lot), max ${c.max_day_lots}; every trade that day uses those lots.` : "Lots per day: OFF.",
-    Number(c.virtual_capital) > 0 ? `Virtual budget: Rs${Number(c.virtual_capital).toLocaleString("en-IN")}${Number(c.max_day_lots) > 0 ? " × today's lots" : ""} + today's net − open premium; from the 4th trade a signal is skipped if 1 entry costs more than this (or than the Dhan balance), and resumes once an exit frees budget.` : "Virtual budget: OFF.",
+    c.first3_rule ? `First-3 rule: first 3 trades always taken (${c.first3_paper ? "always as PAPER trades — no money, they count only for the decision" : "no money in the Dhan account → PAPER trade, counts only for the decision"}); then all same side + avg ≥ 0 → only that side, all same side + avg < 0 → every signal buys the opposite side, mixed → normal.` : "First-3 rule: OFF.",
+    Number(c.virtual_capital) > 0 && Number(c.max_day_lots) > 0 && c.budget_tiers ? `Budget books: at 09:15 the Dhan balance is split into books — every Rs52k → Rs50k book, the rest 42k+ → 40k, 32k+ → 30k, 22k+ → 20k, 12k+ → 10k (below 12k: no real trades); 1 lot per book, max ${c.max_day_lots}; budget = sum of books (e.g. 61k → 50k, 1 lot; 1L → 50k + 40k, 2 lots).`
+      : Number(c.virtual_capital) > 0 && Number(c.max_day_lots) > 0 ? `Lots per day: at 09:15 the Dhan balance sets the day's lots — 1 lot per Rs${Number(c.virtual_capital).toLocaleString("en-IN")} (below that still 1 lot), max ${c.max_day_lots}; every trade that day uses those lots.` : "Lots per day: OFF.",
+    Number(c.virtual_capital) > 0 ? `Virtual budget: ${c.budget_tiers && Number(c.max_day_lots) > 0 ? "today's books" : `Rs${Number(c.virtual_capital).toLocaleString("en-IN")}${Number(c.max_day_lots) > 0 ? " × today's lots" : ""}`} + today's net − open premium; from the 4th trade a signal is skipped if 1 entry costs more than this (or than the Dhan balance), and resumes once an exit frees budget.` : "Virtual budget: OFF.",
     `Priority over Algo 1: ${c.priority_over_algo1 ? "ON — if Algo 1's open LIVE trade leaves too little balance, Algo 1 is exited at market and Algo 2 enters as soon as that SELL fills" : "OFF — Algo 2 skips the signal when balance is short"}.`,
   ];
   return (
