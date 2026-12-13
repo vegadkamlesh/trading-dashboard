@@ -89,7 +89,7 @@ CONDITIONS: List[Tuple[str, str]] = [
     ("vix", "India VIX stable (< 3% intraday move against)"),
 ]
 GATE_CONDITIONS = frozenset({"news", "time_window", "heavyweight_divergence", "vix"})   # always required (classic)
-CONFIG_VERSION = 12  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
+CONFIG_VERSION = 13  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v3: score >= 7, 09:45-15:00, 2R full exit, optional rules off
 #                      v4: software-only stop; Dhan mishandled Algo 2 protective SL-M orders
 #                      v5: NIFTY-only 24-feature score >= 17, VIX gate, expiry 10:45-11:45 block,
@@ -101,8 +101,11 @@ CONFIG_VERSION = 12  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v10: lots per day from the opening balance (max 3)
 #                      v11: no new entries from 14:00; exits unchanged (stop / target / 15:15)
 #                      v12: first 3 trades always PAPER; budget books from the opening balance, max 10 lots
+#                      v13: first 3 trades REAL (PAPER only if the budget can't fund them), no flip,
+#                           decision only after the first 3 trades have closed
 ENTRY_WINDOW_V11 = ("09:45-14:00", "14:00")   # (trade_windows, entry_cutoff)
 V12_FIELDS = {"first3_paper": True, "budget_tiers": True, "max_day_lots": 10}
+V13_FIELDS = {"first3_paper": False, "first3_flip": False, "first3_wait_close": True, "allow_overlap": True}
 BOOK_TIERS = (50000.0, 40000.0, 30000.0, 20000.0, 10000.0)   # budget_tiers: book sizes, biggest first
 BOOK_BUFFER = 2000.0                                          # a book needs its size + this much balance
 
@@ -196,6 +199,8 @@ class Algo2Config(AlgoConfig):
     allow_overlap: bool = False       # True: a new signal may enter while earlier trades are still open
     first3_rule: bool = False         # first 3 trades decide the day: same side + avg>=0 only that side, avg<0 flip
     first3_paper: bool = False        # LIVE: the first 3 trades are always PAPER (decision only, no money)
+    first3_flip: bool = True          # same side + avg<0: True = flip every signal, False = trade signals as they come
+    first3_wait_close: bool = False   # True: decide (and take trade 4+) only after the first 3 trades have closed
     # With max_day_lots: lots/budget from balance_books() (52k -> 50k book ...) instead of balance // virtual_capital
     budget_tiers: bool = False
     virtual_capital: float = 0.0      # >0: after the first 3 trades, entry needs this + today's net - open premium
@@ -466,6 +471,12 @@ class Algo2Engine(AlgoEngine):
         if version < 12 and self.slot == 0:
             # One-time: first 3 PAPER + budget books, max 10 lots (owner request 2026-12-08, live-log backtest).
             for k, v in V12_FIELDS.items():
+                setattr(self.cfg, k, v)
+            self.cfg.config_version = CONFIG_VERSION
+            self._persist()
+        if version < 13 and self.slot == 0:
+            # One-time: first 3 REAL, no flip, decide after the first 3 close (owner request 2026-12-13).
+            for k, v in V13_FIELDS.items():
                 setattr(self.cfg, k, v)
             self.cfg.config_version = CONFIG_VERSION
             self._persist()
@@ -1012,7 +1023,8 @@ def validate_algo2_config(cfg: Dict[str, Any]) -> None:
     if cfg.get("sl_candle_minutes") not in (5, 10, 15):
         raise HTTPException(400, "sl_candle_minutes must be 5, 10 or 15")
     for name in ("first_touch_only", "atm_fallback", "skip_expiry_eve", "tbs_gate", "depth200_gate",
-                 "allow_overlap", "first3_rule", "first3_paper", "budget_tiers"):
+                 "allow_overlap", "first3_rule", "first3_paper", "first3_flip", "first3_wait_close",
+                 "budget_tiers"):
         if not isinstance(cfg.get(name), bool):
             raise HTTPException(400, f"{name} must be true/false")
     vc = cfg.get("virtual_capital")
@@ -1462,14 +1474,16 @@ class Algo2Group:
         if not isinstance(data, dict) or not isinstance(data.get("configs"), dict):
             return None
         saved_version = int(data.get("configVersion") or 0)
-        if saved_version in (10, 11):
-            # The saved 09:00 default moves to the v11 entry window and v12 paper-3 + budget books too;
+        if saved_version in (10, 11, 12):
+            # The saved 09:00 default moves to the v11 entry window, v12 budget books and v13 first-3 rules;
             # everything else is kept.
             for cfg in data["configs"].values():
                 if isinstance(cfg, dict):
                     if saved_version == 10:
                         cfg["trade_windows"], cfg["entry_cutoff"] = ENTRY_WINDOW_V11
-                    cfg.update(V12_FIELDS)
+                    if saved_version < 12:
+                        cfg.update(V12_FIELDS)
+                    cfg.update(V13_FIELDS)
                     cfg["config_version"] = CONFIG_VERSION
             data["configVersion"] = CONFIG_VERSION
             try:
@@ -2362,10 +2376,6 @@ class Algo2Group:
         return (bool(self.cfg.first3_rule) and not self.dry_run
                 and len(self.account_trades_today(account, today)) < FIRST3_TRADES)
 
-    def first3_always_paper(self, account: AccountId, today: str) -> bool:
-        """first3_paper: every first-3 trade is PAPER, even with money in the account."""
-        return bool(self.cfg.first3_paper) and self.first3_paper_ok(account, today)
-
     # ------------------------------------------------ lots per day (max_day_lots)
     def balance_lots_on(self) -> bool:
         return float(self.cfg.virtual_capital or 0) > 0 and int(self.cfg.max_day_lots or 0) > 0
@@ -2473,8 +2483,10 @@ class Algo2Group:
         ]
         if c.first3_rule:
             lines.append(("First-3: first 3 trades always PAPER (no money, decision only)" if c.first3_paper else
-                          "First-3: first 3 trades always (no money -> PAPER)")
-                         + "; then all same side avg>=0 -> only that side, avg<0 -> flip, mixed -> normal")
+                          "First-3: first 3 trades REAL (budget can't fund -> PAPER)")
+                         + ("; decide after all 3 close" if c.first3_wait_close else "; decide at the next signal")
+                         + f": all same side avg>=0 -> only that side, avg<0 -> {'flip' if c.first3_flip else 'normal'}"
+                         + ", mixed -> normal")
         lines.append("After 3: trade only if budget + Dhan balance cover the lots, else skip till an exit frees money")
         stops = [n for n, on in (("trade limit", c.trade_limit), ("stop after SL", c.stop_after_sl),
                                  ("stop after loss", c.stop_after_loss)) if on]
@@ -2510,19 +2522,25 @@ class Algo2Group:
         first = trades[:FIRST3_TRADES]
         if len(first) < FIRST3_TRADES or any(t["state"] == "entry_pending" for t in first):
             return None
+        if self.cfg.first3_wait_close and any(t["state"] != "closed" for t in first):
+            return None
         avg = sum(t["net"] for t in first) / FIRST3_TRADES
         sides = {t["side"] for t in first}
         if len(sides) > 1:
             mode, buy = "normal", None
         elif avg >= 0:
             mode, buy = "only", sides.pop()
-        else:
+        elif self.cfg.first3_flip:
             mode, buy = "flip", OPPOSITE[sides.pop()]
+        else:
+            mode, buy = "normal", None
         self.first3 = {"day": today, "time": now.strftime("%H:%M:%S"), "account": lead, "avg": round(avg, 2),
                        "mode": mode, "side": buy,
                        "trades": [{k: v for k, v in t.items() if k != "locked"} for t in first]}
         tag = {"CALL": "CE", "PUT": "PE"}
-        rule = {"normal": "mixed CE/PE -> normal: every signal trades its own side",
+        rule = {"normal": ("mixed CE/PE" if len({t["side"] for t in first}) > 1 else
+                           f"all {tag.get(first[0]['side'])} and avg < 0 (flip off)")
+                          + " -> normal: every signal trades its own side",
                 "only": f"all {tag.get(buy)} and avg >= 0 -> rest of day ONLY {tag.get(buy)} signals",
                 "flip": f"all {tag.get(OPPOSITE.get(buy))} and avg < 0 -> rest of day EVERY signal buys "
                         f"{tag.get(buy)}"}[mode]
@@ -2533,6 +2551,29 @@ class Algo2Group:
                                                 f"Avg net: {base._rs(avg)}\n👉 {rule}"))
         self.save_settings()
         return self.first3
+
+    def first3_waiting(self, today: str) -> bool:
+        """first3_wait_close: the first 3 trades exist but are not all closed yet - no trade 4 until they are."""
+        return bool(self.cfg.first3_rule and self.cfg.first3_wait_close) and any(
+            len(self.account_trades_today(a, today)) >= FIRST3_TRADES for a in self.entry_accounts)
+
+    def first3_paper_reason(self, account: AccountId, today: str, need: float) -> Optional[str]:
+        """Why a first-3 trade goes PAPER instead of real money (None = take it real)."""
+        if not self.first3_paper_ok(account, today):
+            return None
+        if self.cfg.first3_paper:
+            return "first-3 rule: first 3 trades are PAPER"
+        if self.cfg.virtual_capital <= 0:
+            return None
+        b = self.budget(account, today)
+        if self.cfg.budget_tiers and b["books"] is None:
+            return "first-3 rule: opening balance not read yet -> PAPER"
+        if b["books"] == []:
+            return f"first-3 rule: opening balance Rs{b['openingBalance']:,.0f} < Rs12k (no budget book) -> PAPER"
+        if need > b["free"]:
+            return (f"first-3 rule: Rs{b['capital']:,.0f} budget - free Rs{b['free']:,.0f} < need Rs{need:,.0f} "
+                    "-> PAPER")
+        return None
 
     def _pick_slot(self, account: AccountId) -> Optional["Algo2Engine"]:
         engines = self.slots[account] if self.cfg.allow_overlap else self.slots[account][:1]
@@ -2554,6 +2595,10 @@ class Algo2Group:
         now = now_ist()
         today = now.date().isoformat()
         decision = self.first3_decision(today, now)
+        if decision is None and self.first3_waiting(today):
+            self.history.breakout(now, key, side, m, taken=False, blockers=["first3_wait"])
+            self._skip(key, side, m, "first-3 rule - waiting for the first 3 trades to close before trade 4")
+            return
         if decision and decision["mode"] == "only" and side != decision["side"]:
             self.history.breakout(now, key, side, m, taken=False, blockers=["first3_only"])
             self._skip(key, side, m, f"first-3 rule - only {'CE' if decision['side'] == 'CALL' else 'PE'} "
@@ -2633,7 +2678,10 @@ class Algo2Group:
                 if self.cfg.allow_overlap:
                     self._skip(key, buy, m, f"all {MAX_SLOTS} position slots are in use", account)
                 return
-            if self.first3_always_paper(account, today):
+            lots = self.trade_lots(account) or 1
+            need = premium_now * lot_size_for(key) * lots
+            paper_reason = self.first3_paper_reason(account, today, need)
+            if paper_reason:
                 with account_scope(account):
                     try:
                         async with engine._execution_lock:
@@ -2642,7 +2690,7 @@ class Algo2Group:
                             local = DayLeg(**signal)
                             engine._legs[key] = local
                             engine._signal_t0 = time.perf_counter()
-                            if await engine.enter_paper(local, buy, "first-3 rule: first 3 trades are PAPER"):
+                            if await engine.enter_paper(local, buy, paper_reason):
                                 consumed = True
                     except Exception as exc:  # noqa: BLE001
                         consumed = True
@@ -2656,8 +2704,6 @@ class Algo2Group:
                 return
             if self.cfg.virtual_capital > 0:
                 b = self.budget(account, today)
-                lots = self.trade_lots(account) or 1
-                need = premium_now * lot_size_for(key) * lots
                 if self.cfg.budget_tiers and b["books"] is None and b["trades"] >= FIRST3_TRADES:
                     # Fail closed: no real money without a read balance (plan_day retries every minute).
                     self._skip(key, buy, m, "opening balance not read yet: real entries paused "

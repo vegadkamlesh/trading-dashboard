@@ -43,6 +43,8 @@ class ConfigPatch(BaseModel):
     allow_overlap: Optional[bool] = None
     first3_rule: Optional[bool] = None
     first3_paper: Optional[bool] = None
+    first3_flip: Optional[bool] = None
+    first3_wait_close: Optional[bool] = None
     budget_tiers: Optional[bool] = None
     virtual_capital: Optional[float] = None
     fixed_lots: Optional[int] = None

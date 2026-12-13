@@ -561,6 +561,12 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     trades. If the balance cannot be read, real entries are paused (fail closed; first 3 stay
     PAPER) and the balance is re-read every minute. The saved 09:00 default (`baseline.json` v10/v11) moves to v12 once on upgrade.
     Live-log backtest 16-Nov–7-Dec (14 days, 1 lot): ₹20k +₹44,497, ₹30k +₹54,960, ₹40k +₹54,417.
+  - **First 3 REAL, no flip, decide after they close** (config v13, 13-Dec-2026): `first3_paper`
+    off — the first 3 trades use real money from the budget books (no book / budget short →
+    that trade is PAPER). `first3_wait_close` on: trade 4 is decided only after all 3 have closed;
+    signals in between are skipped. `first3_flip` off: all same side with avg < 0 → normal (take
+    whatever signal comes) instead of buying the opposite side; same side avg ≥ 0 → only that side.
+    Overlap stays ON. The saved 09:00 default moves to v13 once on upgrade.
 - With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute
   as that exit** (exit 12:36:29 → next entry from 12:37:00; a touch in the exit minute is spent).
