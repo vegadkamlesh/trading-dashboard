@@ -1460,7 +1460,7 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((entered, g.first3["mode"]), ([(0, "PUT")], "normal"))
         self.assertIsNone(g.signal_ctx["NIFTY"]["flipDist"])
 
-    async def test_v11_config_and_saved_default_move_to_v13_first3_real_budget_books(self):
+    async def test_v11_config_and_saved_default_move_to_v14_first3_real_flip_no_wait(self):
         saved = {**engine_module.asdict(self.engine.cfg), "config_version": 11, "max_day_lots": 3,
                  "trade_windows": "09:45-14:00", "entry_cutoff": "14:00", "min_score": 4}
         with patch.object(self.engine._store, "load_state", return_value={"config": saved}), \
@@ -1469,15 +1469,16 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
         cfg = self.engine.cfg
         self.assertEqual((cfg.first3_paper, cfg.first3_flip, cfg.first3_wait_close, cfg.budget_tiers,
                           cfg.max_day_lots, cfg.min_score, cfg.config_version),
-                         (False, False, True, True, 10, 4, engine_module.CONFIG_VERSION))
+                         (False, True, False, True, 10, 4, engine_module.CONFIG_VERSION))
         v12 = {**saved, "config_version": 12, "first3_paper": True, "budget_tiers": True, "max_day_lots": 10}
-        for version, cfg_saved in ((11, saved), (12, v12)):
+        v13 = {**v12, "config_version": 13, "first3_paper": False, "first3_flip": False, "first3_wait_close": True}
+        for version, cfg_saved in ((11, saved), (12, v12), (13, v13)):
             with open(os.path.join(self.tmp.name, "baseline.json"), "w", encoding="utf-8") as fh:
                 json.dump({"configVersion": version, "accounts": ["master"], "configs": {"master": cfg_saved}}, fh)
             want = Algo2Group(self.tmp.name).baseline["configs"]["master"]
             self.assertEqual((want["first3_paper"], want["first3_flip"], want["first3_wait_close"],
                               want["budget_tiers"], want["max_day_lots"], want["min_score"], want["trade_windows"]),
-                             (False, False, True, True, 10, 4, "09:45-14:00"), version)
+                             (False, True, False, True, 10, 4, "09:45-14:00"), version)
 
     async def test_enter_paper_in_live_mode_never_reaches_the_broker(self):
         g, eng = self.group, self.engine

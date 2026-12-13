@@ -567,6 +567,9 @@ Example risk: 20-pt candle × 0.7 delta × 390 qty ≈ ₹5,460.
     signals in between are skipped. `first3_flip` off: all same side with avg < 0 → normal (take
     whatever signal comes) instead of buying the opposite side; same side avg ≥ 0 → only that side.
     Overlap stays ON. The saved 09:00 default moves to v13 once on upgrade.
+  - **First 3 REAL + flip, no wait** (config v14, 13-Dec-2026): v13 with `first3_flip` back on and
+    `first3_wait_close` off — the decision is made at the 4th signal even if the first 3 are still
+    open (open trades counted at their current price), as before v13. Default moves to v14 on upgrade.
 - With `allow_overlap` OFF: **only one position at a time**:
   a new signal is taken only after the previous trade has closed, and **not in the same minute
   as that exit** (exit 12:36:29 → next entry from 12:37:00; a touch in the exit minute is spent).

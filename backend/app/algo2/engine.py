@@ -89,7 +89,7 @@ CONDITIONS: List[Tuple[str, str]] = [
     ("vix", "India VIX stable (< 3% intraday move against)"),
 ]
 GATE_CONDITIONS = frozenset({"news", "time_window", "heavyweight_divergence", "vix"})   # always required (classic)
-CONFIG_VERSION = 13  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
+CONFIG_VERSION = 14  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v3: score >= 7, 09:45-15:00, 2R full exit, optional rules off
 #                      v4: software-only stop; Dhan mishandled Algo 2 protective SL-M orders
 #                      v5: NIFTY-only 24-feature score >= 17, VIX gate, expiry 10:45-11:45 block,
@@ -103,9 +103,11 @@ CONFIG_VERSION = 13  # v2: gate + score entry, OI velocity 10%, VWAP band 1.0 sd
 #                      v12: first 3 trades always PAPER; budget books from the opening balance, max 10 lots
 #                      v13: first 3 trades REAL (PAPER only if the budget can't fund them), no flip,
 #                           decision only after the first 3 trades have closed
+#                      v14: v13 with flip back on and no wait (decide at the 4th signal, first 3 may be open)
 ENTRY_WINDOW_V11 = ("09:45-14:00", "14:00")   # (trade_windows, entry_cutoff)
 V12_FIELDS = {"first3_paper": True, "budget_tiers": True, "max_day_lots": 10}
 V13_FIELDS = {"first3_paper": False, "first3_flip": False, "first3_wait_close": True, "allow_overlap": True}
+V14_FIELDS = {"first3_flip": True, "first3_wait_close": False}
 BOOK_TIERS = (50000.0, 40000.0, 30000.0, 20000.0, 10000.0)   # budget_tiers: book sizes, biggest first
 BOOK_BUFFER = 2000.0                                          # a book needs its size + this much balance
 
@@ -477,6 +479,12 @@ class Algo2Engine(AlgoEngine):
         if version < 13 and self.slot == 0:
             # One-time: first 3 REAL, no flip, decide after the first 3 close (owner request 2026-12-13).
             for k, v in V13_FIELDS.items():
+                setattr(self.cfg, k, v)
+            self.cfg.config_version = CONFIG_VERSION
+            self._persist()
+        if version < 14 and self.slot == 0:
+            # One-time: flip back on, decide at the 4th signal without waiting (owner request 2026-12-13).
+            for k, v in V14_FIELDS.items():
                 setattr(self.cfg, k, v)
             self.cfg.config_version = CONFIG_VERSION
             self._persist()
@@ -1474,8 +1482,8 @@ class Algo2Group:
         if not isinstance(data, dict) or not isinstance(data.get("configs"), dict):
             return None
         saved_version = int(data.get("configVersion") or 0)
-        if saved_version in (10, 11, 12):
-            # The saved 09:00 default moves to the v11 entry window, v12 budget books and v13 first-3 rules;
+        if saved_version in (10, 11, 12, 13):
+            # The saved 09:00 default moves to the v11 entry window, v12 budget books and v13/v14 first-3 rules;
             # everything else is kept.
             for cfg in data["configs"].values():
                 if isinstance(cfg, dict):
@@ -1483,7 +1491,9 @@ class Algo2Group:
                         cfg["trade_windows"], cfg["entry_cutoff"] = ENTRY_WINDOW_V11
                     if saved_version < 12:
                         cfg.update(V12_FIELDS)
-                    cfg.update(V13_FIELDS)
+                    if saved_version < 13:
+                        cfg.update(V13_FIELDS)
+                    cfg.update(V14_FIELDS)
                     cfg["config_version"] = CONFIG_VERSION
             data["configVersion"] = CONFIG_VERSION
             try:
