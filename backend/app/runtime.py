@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import logging
 
+from fastapi import HTTPException
+
 from .config import get_settings
 
 logger = logging.getLogger("dhan.runtime")
+PAPER_START_BALANCE = 100_000.0
+PAPER_ONLY_MESSAGE = "Paper-only mode is locked by the server configuration."
 _dry_run: bool | None = None
 _fast_orders: bool | None = None
 
@@ -30,7 +34,16 @@ def _ensure_init() -> None:
 
 def is_dry_run() -> bool:
     _ensure_init()
-    return bool(_dry_run)
+    return paper_only() or bool(_dry_run)
+
+
+def paper_only() -> bool:
+    return get_settings().app_paper_only
+
+
+def check_trading_mode(dry_run: bool) -> None:
+    if not dry_run and paper_only():
+        raise HTTPException(409, PAPER_ONLY_MESSAGE)
 
 
 def is_fast_orders() -> bool:
@@ -40,6 +53,7 @@ def is_fast_orders() -> bool:
 
 def set_dry_run(value: bool) -> bool:
     global _dry_run
+    check_trading_mode(value)
     _ensure_init()
     _dry_run = bool(value)
     logger.info("Trading dry-run setting changed", extra={

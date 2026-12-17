@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     # Operator-approved defaults: LIVE orders, no PIN, algo armed at startup.
     # Override in .env (APP_DRY_RUN=true etc.) for a safe local/test setup.
     app_dry_run: bool = False
+    app_paper_only: bool = False
     # Fast orders: when True, the order PIN is NOT required (1-click scalping).
     app_fast_orders: bool = True
     # Accounts enabled for orders/algo at startup, e.g. "master,child".

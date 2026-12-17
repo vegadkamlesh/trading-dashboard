@@ -86,6 +86,7 @@ interface Algo2Status {
 
 interface Baseline {
   savedAt: string | null; accounts: Account[] | null; outdated: boolean; diff: string[];
+  paperOnly?: boolean;
   resetDay: string | null; resetAt: string;
   lastReset: { day: string; time: string; ok: boolean; changes: string[]; error?: string; warning?: string } | null;
 }
@@ -230,8 +231,9 @@ function ControlBar({ st, busy, anyOpen, call }: {
       <button className={st.enabled ? "btn-ghost" : "btn-buy"} disabled={busy} onClick={toggleEnabled}>
         {st.enabled ? "Turn OFF" : "Turn ON"}
       </button>
-      <button className="btn-ghost" disabled={busy || st.enabled || anyOpen} onClick={switchMode}
-        title={st.enabled || anyOpen ? "Turn Algo 2 OFF and close positions first" : ""}>
+      <button className="btn-ghost" disabled={busy || st.enabled || anyOpen || st.baseline?.paperOnly} onClick={switchMode}
+        title={st.baseline?.paperOnly ? "Paper-only mode is locked by the server configuration."
+          : st.enabled || anyOpen ? "Turn Algo 2 OFF and close positions first" : ""}>
         {st.dryRun ? "Switch to LIVE" : "Switch to PAPER"}
       </button>
       <span className="text-xs text-slate-400">Accounts:</span>
@@ -262,15 +264,16 @@ function BaselineBar({ st, busy, call }: {
   st: Algo2Status; busy: boolean; call: (p: string, b?: unknown, l?: string) => Promise<void>;
 }) {
   const b = st.baseline;
+  const defaultMode = b?.paperOnly ? "PAPER" : "LIVE";
   const save = () => {
     if (!window.confirm("Save the CURRENT Algo 2 settings (Master + Child) and selected accounts as the default? "
-      + "Every trading day at 09:00 Algo 2 is reset to this default, LIVE and ON.")) return;
+      + `Every trading day at 09:00 Algo 2 is reset to this default, ${defaultMode} and ON.`)) return;
     void call("/api/algo2/baseline", undefined, "Algo 2 default saved");
   };
   const last = b?.lastReset;
   return (
     <div className="flex w-full flex-wrap items-center gap-2 border-t border-slate-800 pt-2 text-[11px]">
-      <span className="text-slate-300">⏰ Daily {b?.resetAt ?? "09:00"} reset → default settings, LIVE, ON
+      <span className="text-slate-300">⏰ Daily {b?.resetAt ?? "09:00"} reset → default settings, {defaultMode}, ON
         {b?.accounts ? ` (${b.accounts.join(" + ")})` : ""}</span>
       <span className="text-slate-500">· default saved {b?.savedAt ?? "never"}</span>
       {b && (b.diff.length

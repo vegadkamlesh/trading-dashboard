@@ -29,6 +29,42 @@ def position(**changes):
 
 
 class AlgoRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paper_only_wallet_shares_reserved_premium_and_resets_realised_pnl_by_day(self):
+        master, other_algo, child = AlgoEngine("master"), AlgoEngine("master"), AlgoEngine("child")
+        master.paper_balance_engines = other_algo.paper_balance_engines = (master, other_algo)
+        now = datetime(2026, 12, 15, 11, 0, tzinfo=algo_module.IST)
+        other_algo._position = position(dry_run=True, entry_premium=100.0)
+        master._today_trades = [
+            {"date": "2026-12-15", "dryRun": True, "premiumPnl": 300.0},
+            {"date": "2026-12-15", "dryRun": False, "premiumPnl": 500.0},
+            {"date": "2026-12-14", "dryRun": True, "premiumPnl": -6500.0},
+        ]
+        with patch.object(algo_module.runtime, "paper_only", return_value=True), \
+                patch.object(algo_module, "now_ist", return_value=now):
+            self.assertEqual(await master._balance(), 93_800)
+            self.assertEqual(await other_algo._balance(), 93_800)
+            self.assertEqual(await child._balance(), 100_000)
+        other_algo._position = None
+        self.assertEqual(master.paper_available_balance("2026-12-16"), 100_000)
+
+    async def test_paper_only_rejects_live_setting_and_low_level_order_without_network(self):
+        from app.routers import settings
+
+        with patch.object(algo_module.runtime, "paper_only", return_value=True):
+            self.assertTrue(algo_module.runtime.is_dry_run())
+            with self.assertRaises(settings.HTTPException) as failure:
+                await settings.set_dry_run(settings.ToggleBody(value=False), "test", None)
+            self.assertEqual(failure.exception.status_code, 409)
+
+        client = DhanClient()
+        with patch("app.dhan_client.get_settings", return_value=MagicMock(app_paper_only=True)), \
+                patch.object(client, "_send", new_callable=AsyncMock) as send:
+            for attempt in (client.place_order({}), client.place_super_order({}), client.cancel_order("id")):
+                with self.assertRaises(DhanAPIError) as failure:
+                    await attempt
+                self.assertEqual(failure.exception.error_code, "PAPER_ONLY")
+            send.assert_not_awaited()
+
     def setUp(self):
         self.store_patch = patch.object(algo_module, "store", MagicMock())
         self.store_patch.start()

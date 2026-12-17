@@ -401,6 +401,29 @@ class Algo2EngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.group.cfg.max_hold_minutes, 20)
         self.assertEqual(Algo2Group(self.tmp.name).reset_day, "2026-12-02")
 
+    async def test_paper_only_overrides_saved_live_mode_and_uses_virtual_opening_balance(self):
+        self.group.dry_run = False
+        self.group.save_baseline()
+        self.group.save_settings()
+        now = datetime(2026, 12, 15, 9, 0, tzinfo=IST)
+        with patch.object(engine_module.runtime, "paper_only", return_value=True):
+            group = Algo2Group(self.tmp.name)
+            group.items["master"].cfg.max_day_lots = 10
+            group.items["master"].cfg.virtual_capital = 50_000
+            group.save_baseline()
+            self.assertTrue(group.dry_run)
+            with self.assertRaises(HTTPException):
+                group.set_mode(False)
+            with patch.object(group, "set_enabled", new_callable=AsyncMock) as arm, \
+                    patch.object(group.master, "_balance", new_callable=AsyncMock) as balance:
+                await group.daily_reset(now)
+                arm.assert_awaited_once_with(True)
+                await group.plan_day(now.replace(minute=15))
+                balance.assert_not_awaited()
+            self.assertTrue(group.dry_run)
+            self.assertTrue(group._baseline_status()["paperOnly"])
+            self.assertEqual(group.day_plan["accounts"]["master"]["balance"], 100_000)
+
     def test_depth200_gate_and_hold_settings_persist_for_both_accounts(self):
         self.group.set_config({"tbs_gate": True, "depth200_gate": True, "max_hold_minutes": 15})
         restored = Algo2Group(self.tmp.name)

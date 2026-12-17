@@ -46,7 +46,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
-from .. import algo as base
+from .. import algo as base, runtime
 from ..accounts import ACCOUNT_IDS, AccountId, account_credentials, account_scope
 from ..algo import (
     IST, MAX_PRICE_AGE, TERMINAL_ORDERS, AlgoConfig, AlgoEngine, DayLeg, Position,
@@ -1197,8 +1197,8 @@ class Algo2Group:
         self.dir = directory
         os.makedirs(directory, exist_ok=True)
         self.settings_path = os.path.join(directory, "group.json")
-        self.dry_run = False
-        self.saved_enabled = True     # default ON + LIVE until the operator turns it OFF
+        self.dry_run = runtime.paper_only()
+        self.saved_enabled = True
         defaults = tuple(a for a in ACCOUNT_IDS if a in get_settings().trading_default_accounts)
         self.entry_accounts: Tuple[AccountId, ...] = defaults or ("master",)
         self.signal_day: Optional[str] = None
@@ -1252,7 +1252,7 @@ class Algo2Group:
                 data = json.load(fh)
         except (OSError, ValueError):
             return
-        self.dry_run = bool(data.get("dryRun", False))
+        self.dry_run = runtime.paper_only() or bool(data.get("dryRun", False))
         if int(data.get("configVersion") or 0) < 8:
             # A new score model (v7 2026-11-22, v8 2026-11-23) starts in PAPER (owner request) until the next
             # save records the current version, e.g. the operator switching to LIVE.
@@ -1267,7 +1267,8 @@ class Algo2Group:
         first3 = data.get("first3")
         self.first3 = first3 if isinstance(first3, dict) and first3.get("day") else None
         plan = data.get("dayPlan")
-        self.day_plan = plan if isinstance(plan, dict) and plan.get("day") else None
+        self.day_plan = (plan if isinstance(plan, dict) and plan.get("day")
+                         and bool(plan.get("paperOnly")) == runtime.paper_only() else None)
         self.reset_day = data.get("resetDay")
         self.eod_day = data.get("eodDay")
         reset = data.get("lastReset")
@@ -1439,6 +1440,7 @@ class Algo2Group:
         return self.status()
 
     def set_mode(self, dry_run: bool) -> Dict[str, Any]:
+        runtime.check_trading_mode(dry_run)
         if self.has_position():
             raise HTTPException(409, "Exit the open Algo 2 position before switching Paper/Live.")
         if self.enabled:
@@ -1517,11 +1519,12 @@ class Algo2Group:
         self.baseline = data
         with account_scope("master"):
             self.master._log(f"Algo 2 default settings saved ({reason}); restored daily at 09:00 IST "
-                             f"with LIVE + ON for {', '.join(data['accounts'])}.", level="info", shared=True)
+                             f"with {'PAPER' if runtime.paper_only() else 'LIVE'} + ON for "
+                             f"{', '.join(data['accounts'])}.", level="info", shared=True)
         return self.status()
 
     def baseline_diff(self) -> List[str]:
-        """What differs from the saved default (config per account, accounts, LIVE mode)."""
+        """What differs from the saved default (config per account, accounts, mode)."""
         base_ = self.baseline
         if not base_:
             return []
@@ -1535,8 +1538,8 @@ class Algo2Group:
         accounts = self._baseline_accounts()
         if accounts != self.entry_accounts:
             out.append(f"accounts: {','.join(self.entry_accounts)} -> {','.join(accounts)}")
-        if self.dry_run:
-            out.append("mode: PAPER -> LIVE")
+        if self.dry_run != runtime.paper_only():
+            out.append("mode: LIVE -> PAPER" if runtime.paper_only() else "mode: PAPER -> LIVE")
         return out
 
     def _baseline_accounts(self) -> Tuple[AccountId, ...]:
@@ -1549,10 +1552,11 @@ class Algo2Group:
         return {"savedAt": base_.get("savedAt"), "accounts": base_.get("accounts"),
                 "outdated": bool(base_) and int(base_.get("configVersion") or 0) != CONFIG_VERSION,
                 "diff": self.baseline_diff(), "resetDay": self.reset_day, "lastReset": self.last_reset,
+                "paperOnly": runtime.paper_only(),
                 "resetAt": f"{DAILY_RESET_START // 60:02d}:{DAILY_RESET_START % 60:02d}"}
 
     async def daily_reset(self, now: datetime) -> None:
-        """Once per trading day at 09:00-09:15 IST: saved default config, LIVE, ON for the default accounts.
+        """Once per trading day at 09:00-09:15 IST: restore defaults and arm the default accounts.
         Changes made after this run stay for the rest of the day."""
         today = now.date().isoformat()
         minute = now.hour * 60 + now.minute
@@ -1595,7 +1599,7 @@ class Algo2Group:
                                 result["warning"] = f"{account} config not restored: {exc.detail}"
             self.sync_slots()
             self.news.window_minutes = self.cfg.event_window_minutes
-            self.dry_run = False
+            self.dry_run = runtime.paper_only()
             self.entry_accounts = self._baseline_accounts()
             self.save_settings()
         if int(self.baseline.get("configVersion") or 0) != CONFIG_VERSION:
@@ -1609,7 +1613,8 @@ class Algo2Group:
                 self._arm_retry = {"day": today, "attempt": 1, "at": time.monotonic() + ARM_RETRY_SECONDS}
                 result["retrying"] = True
         self.save_settings()
-        msg = (f"Algo 2 09:00 default reset: LIVE, accounts {','.join(self.entry_accounts)}, "
+        msg = (f"Algo 2 09:00 default reset: {'PAPER' if self.dry_run else 'LIVE'}, accounts "
+               f"{','.join(self.entry_accounts)}, "
                f"{'ON' if result['ok'] else 'ARM FAILED - ' + str(result.get('error'))}. "
                + (f"Restored {len(changes)} change(s): " + "; ".join(changes[:20]) if changes
                   else "Settings already matched the default.")
@@ -2422,13 +2427,14 @@ class Algo2Group:
         return cap * self.trade_lots(account) if self.balance_lots_on() else cap
 
     async def plan_day(self, now: datetime) -> None:
-        """Once a day at the first tick (09:15): read each account's Dhan balance, fix today's lots, send the plan."""
+        """Once a day at the first tick (09:15): fix today's lots from the opening funds."""
         if not self.balance_lots_on():
             return
         today = now.date().isoformat()
         fresh = not self.day_plan or self.day_plan.get("day") != today
         if fresh:
-            self.day_plan = {"day": today, "time": now.strftime("%H:%M:%S"), "accounts": {}}
+            self.day_plan = {"day": today, "time": now.strftime("%H:%M:%S"), "accounts": {},
+                             "paperOnly": runtime.paper_only()}
         rows = self.day_plan["accounts"]
         todo = [a for a in self.entry_accounts if (a == "master" or all(account_credentials(a)))
                 and (rows.get(a) or {}).get("balance") is None]
@@ -2438,7 +2444,8 @@ class Algo2Group:
         for account in todo:
             with account_scope(account):
                 try:
-                    balance: Optional[float] = await self.items[account]._balance()
+                    balance: Optional[float] = (runtime.PAPER_START_BALANCE if runtime.paper_only()
+                                                else await self.items[account]._balance())
                 except Exception:  # noqa: BLE001 - 1 lot until the balance can be read
                     balance = None
             had = rows.get(account)

@@ -69,6 +69,7 @@ async def set_dry_run(
     _session: str = Depends(require_session),
     _csrf: None = Depends(require_csrf),
 ):
+    runtime.check_trading_mode(body.value)
     targets = [(None, algo)] if isinstance(algo, AlgoEngine) else list(engines.items.items())
     async with engines.selection_lock, AsyncExitStack() as stack:
         for _, engine in targets:

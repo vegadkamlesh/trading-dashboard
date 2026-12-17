@@ -420,6 +420,10 @@ class DhanClient:
         json: Optional[Dict[str, Any]] = None,
         throttle: bool = True,
     ) -> Any:
+        if (method != "GET" and (path == "/orders" or path.startswith("/orders/")
+                                or path == "/super/orders" or path.startswith("/super/orders/"))
+                and get_settings().app_paper_only):
+            raise DhanAPIError(409, "PAPER_ONLY", "Broker order writes are disabled in paper-only mode.")
         if self.account_id != "master-data" or self._mock or not path.startswith(_DATA_PATHS):
             return await self._send(method, path, json=json, throttle=throttle)
         if self.on_backup_data:

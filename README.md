@@ -1141,10 +1141,17 @@ command se dobara start.
 | --- | --- | --- |
 | `.env` `APP_DRY_RUN` | Manual orders + Algo 1 | `.env` jaisa |
 | Algo 2 tab ka **Paper/Live** button | Sirf Algo 2 | Naye install par **LIVE + ON** |
+| `APP_PAPER_ONLY=true` | Manual orders + dono algos; broker order writes blocked | Server lock; UI se LIVE nahi ho sakta |
 
-Algo 2 `APP_DRY_RUN` ko **nahi** maanta. Pehle din: dashboard → 🤖 Algo 2 → **OFF → PAPER → ON**
-(choice save rehti hai). Asli trading shuru karni ho: `APP_DRY_RUN=false` + restart, aur
-Algo 2 tab me **OFF → LIVE → ON**.
+`APP_PAPER_ONLY=true` ke saath Algo 2 ka 09:00 IST reset bhi PAPER rehta hai. Dono algos
+har account ka ek shared virtual wallet use karte hain: har IST din Rs 1,00,000 opening
+balance, us din ka realised paper P/L, aur khuli paper positions ke liye premium reserve.
+Master aur Child ke wallets alag hain. Dono accounts ko auto-arm karne ke liye
+`TRADING_DEFAULT_ACCOUNTS=master,child`, `ALGO_AUTO_ARM=true` aur Algo 2 ke saved default
+mein dono accounts rakhein. LIVE wapas chalu karne se pehle server lock hatana aur restart zaroori hai.
+
+Server lock ke bina Algo 2 `APP_DRY_RUN` se independent hai: tab par **OFF → PAPER → ON**.
+Uska 09:00 IST reset bina lock ke LIVE par lautata hai.
 
 ### 8. Update lena (owner ne naya code push kiya)
 

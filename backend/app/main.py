@@ -92,6 +92,11 @@ async def trading_lifespan(app: FastAPI):
         runtime.is_fast_orders(),
     )
     if s.is_configured():
+        if s.app_paper_only:
+            for account in ACCOUNT_IDS:
+                peers = (engines.items[account], *algo2_group.slots[account])
+                for trader in peers:
+                    trader.paper_balance_engines = peers
         await engine.start()
         logger.info("Option chain poller started for: %s", s.oc_polled_indices)
         await engines.start()
@@ -99,7 +104,7 @@ async def trading_lifespan(app: FastAPI):
         from .routers.trading_accounts import apply_startup_defaults
         await apply_startup_defaults()
         await algo2_group.start()
-        logger.info("Algo 2 engine ready (ON/Live by default; controlled from the Algo 2 tab)")
+        logger.info("Algo 2 engine ready (paper-only=%s)", s.app_paper_only)
     from .morning_check import morning_check_loop
     morning_task = asyncio.create_task(morning_check_loop(), name="morning-check") if s.is_configured() else None
     try:

@@ -363,6 +363,7 @@ class AlgoEngine:
         self._recovered: Optional[str] = None
         self._signal_day: Optional[str] = None
         self._signal_count = 0
+        self.paper_balance_engines: tuple[AlgoEngine, ...] = (self,)
 
     def _signals_used(self, today: str) -> int:
         if self._signal_day != today:
@@ -1971,12 +1972,22 @@ class AlgoEngine:
                 return abs(float(d)) if d else None
         return None
 
+    def paper_available_balance(self, today: str) -> float:
+        realised = locked = 0.0
+        for engine in self.paper_balance_engines:
+            for trade in engine._today_trades:
+                if trade.get("dryRun") and (trade.get("date") or engine._day) == today:
+                    realised += float(trade.get("premiumPnl") or 0)
+            pos = engine._position
+            if pos is not None and pos.dry_run:
+                locked += pos.entry_premium * (pos.entry_quantity or pos.quantity)
+        return max(0.0, runtime.PAPER_START_BALANCE + realised - locked)
+
     async def _balance(self) -> float:
         if self._is_dry():
-            base = getattr(self, "_paper_balance", None)
-            if base is None:
-                base = 100000.0
-            return float(base)
+            if runtime.paper_only():
+                return self.paper_available_balance(now_ist().date().isoformat())
+            return float(getattr(self, "_paper_balance", runtime.PAPER_START_BALANCE))
         try:
             f = await get_dhan_client().get_fund_limit()
             raw = f.get("availabelBalance") if isinstance(f, dict) else None
@@ -2292,8 +2303,8 @@ class AlgoEngine:
         }
         self._today_trades.append(trade)
         self._store.append_trade(trade)
-        if pos.dry_run:
-            self._paper_balance = getattr(self, "_paper_balance", 100000.0) + gross_premium_pnl
+        if pos.dry_run and not runtime.paper_only():
+            self._paper_balance = getattr(self, "_paper_balance", runtime.PAPER_START_BALANCE) + gross_premium_pnl
         level = "success" if exit_premium >= pos.entry_premium else "warn"
         total, count = self._today_pnl()
         self._log(
@@ -2432,7 +2443,8 @@ class AlgoEngine:
             "brokerSyncError": self._broker_sync_error,
             "brokerNetQty": self._broker_net_qty,
             "brokerPositionPnl": self._broker_position_pnl,
-            "paperBalance": getattr(self, "_paper_balance", None),
+            "paperBalance": (round(self.paper_available_balance(now.date().isoformat()), 2)
+                             if runtime.paper_only() else getattr(self, "_paper_balance", None)),
             "uptimeSeconds": round(time.time() - self._started_at, 0),
             "events": self._events[-60:],
         }
